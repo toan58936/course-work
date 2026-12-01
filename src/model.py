@@ -1,4 +1,4 @@
-"""Kiến trúc hồi quy văn bản: Pretrained Transformer Encoder + Pooling + Linear(H -> 1) [+ Aux 5-class]."""
+"""Kiến trúc hồi quy văn bản: Pretrained Transformer Encoder + Pooling + Linear(H -> 1)."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ def cls_pool(last_hidden_state: torch.Tensor) -> torch.Tensor:
 
 
 class TextRegressor(nn.Module):
-    """Transformer backbone (full fine-tune) + pooling + regression head [+ optional 5-class aux head]."""
+    """Transformer backbone (full fine-tune) + pooling + regression head."""
 
     def __init__(
         self,
@@ -33,8 +33,6 @@ class TextRegressor(nn.Module):
         pooling: str = "mean",
         dropout: float = 0.1,
         output_bias_init: Optional[float] = None,
-        use_aux_cls: bool = False,
-        aux_blend: float = 0.0,
     ):
         super().__init__()
         if pooling not in ("mean", "cls"):
@@ -48,34 +46,11 @@ class TextRegressor(nn.Module):
             with torch.no_grad():
                 self.head.bias.fill_(float(output_bias_init))
 
-        self.aux_blend = float(aux_blend) if use_aux_cls else 0.0
-        if use_aux_cls:
-            self.cls_head: Optional[nn.Linear] = nn.Linear(hidden_size, 5)
-            self.register_buffer("star_values", torch.arange(1.0, 6.0, dtype=torch.float32))
-        else:
-            self.cls_head = None
-
-    def forward(
-        self,
-        input_ids: torch.Tensor,
-        attention_mask: torch.Tensor,
-        return_aux: bool = False,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
         hidden = self.backbone(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state
         pooled = mean_pool(hidden, attention_mask) if self.pooling == "mean" else cls_pool(hidden)
         feat = self.dropout(pooled)
-        reg = self.head(feat).squeeze(-1)
-
-        if self.cls_head is None:
-            return reg
-        logits = self.cls_head(feat)
-        if return_aux:
-            return reg, logits
-        if self.aux_blend > 0.0:
-            probs = torch.softmax(logits.float(), dim=-1)
-            cls_exp = (probs * self.star_values.to(probs.dtype)).sum(dim=-1)
-            return (1.0 - self.aux_blend) * reg.float() + self.aux_blend * cls_exp
-        return reg
+        return self.head(feat).squeeze(-1)
 
 
 def _backbone_spec(backbone: str) -> dict:
@@ -92,8 +67,6 @@ def build_model(
     pretrained: bool = True,
     backbone_config=None,
     output_bias_init: Optional[float] = None,
-    use_aux_cls: bool = False,
-    aux_blend: float = 0.0,
 ) -> TextRegressor:
     """Dựng TextRegressor cho bert / distilbert / roberta (bỏ pooler thừa nếu có)."""
     spec = _backbone_spec(backbone)
@@ -110,8 +83,6 @@ def build_model(
         pooling=pooling,
         dropout=dropout,
         output_bias_init=output_bias_init,
-        use_aux_cls=use_aux_cls,
-        aux_blend=aux_blend,
     )
 
 

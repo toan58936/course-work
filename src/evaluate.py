@@ -1,7 +1,7 @@
 """Đánh giá tập Val/Test, gộp bảng dự đoán, xuất model_summary.csv và suy luận nhanh.
 
 Ví dụ:
-    python -m src.evaluate val  --checkpoint outputs/roberta_mse_saved/checkpoints/roberta_mse/best_model.pt --model roberta_mse --work-dir .
+    python -m src.evaluate val  --checkpoint checkpoints/roberta_v2/best_model.pt --model roberta_v2 --work-dir .
     python -m src.evaluate test --checkpoint checkpoints/roberta_v2/best_model.pt --model roberta_v2 --work-dir /kaggle/working
     python -m src.evaluate text --checkpoint checkpoints/roberta_v2/best_model.pt --text "Great food, slow service"
 """
@@ -43,7 +43,7 @@ def load_trained_model(
     *,
     backbone_config=None,
 ) -> tuple[torch.nn.Module, dict]:
-    """Dựng lại mô hình offline từ best_model.pt (tương thích cả Tầng 2 cũ và E5 có aux head)."""
+    """Dựng lại mô hình offline từ best_model.pt."""
     ckpt = load_checkpoint(checkpoint_path, map_location="cpu")
     run_config = ckpt.get("run_config")
     model_state = ckpt.get("model_state_dict")
@@ -66,18 +66,12 @@ def load_trained_model(
         )
         backbone_config = AutoConfig.from_pretrained(BACKBONES[backbone]["hf_name"])
 
-    aux_cls_weight = float(run_config.get("aux_cls_weight", 0.0))
-    aux_blend = float(run_config.get("aux_blend", 0.0))
-    has_aux = (aux_cls_weight > 0.0) or any(k.startswith("cls_head.") for k in model_state)
-
     model = build_model(
         backbone,
         pooling=run_config.get("pooling", "mean"),
         dropout=float(run_config.get("dropout", 0.1)),
         pretrained=False,
         backbone_config=backbone_config,
-        use_aux_cls=has_aux,
-        aux_blend=aux_blend,
     )
     model.load_state_dict(model_state)
     dev = get_device(device) if isinstance(device, str) else device
@@ -154,7 +148,6 @@ def evaluate_split_run(
     batch_size: int = 32,
     device: str | torch.device = "auto",
     fp16: Optional[bool] = None,
-    bucket_by_length: Optional[bool] = None,
     num_workers: int = 0,
     overwrite: bool = False,
     tokenizer=None,
@@ -176,7 +169,6 @@ def evaluate_split_run(
     run_cfg = info["run_config"]
     max_length = int(run_cfg.get("max_length", 256))
     strategy = run_cfg.get("truncation_strategy", "tail")
-    use_bucket = bool(run_cfg.get("bucket_by_length", False)) if bucket_by_length is None else bool(bucket_by_length)
     tok = tokenizer or build_tokenizer(info["backbone"])
 
     parquet_path = Path(data_dir) / f"{split}.parquet"
@@ -188,7 +180,6 @@ def evaluate_split_run(
         max_length=max_length,
         truncation_strategy=strategy,
         shuffle=False,
-        bucket_by_length=use_bucket,
         num_workers=num_workers,
     )
 
@@ -213,9 +204,6 @@ def evaluate_split_run(
         "checkpoint_epoch": info["epoch"],
         "max_length": max_length,
         "truncation_strategy": strategy,
-        "bucket_by_length": use_bucket,
-        "aux_cls_weight": float(run_cfg.get("aux_cls_weight", 0.0)),
-        "aux_blend": float(run_cfg.get("aux_blend", 0.0)),
         "n": len(df),
         "rmse": eval_rmse,
         "mae": eval_mae,
@@ -229,7 +217,7 @@ def evaluate_split_run(
     write_json(meta_path, meta)
     print(
         f"[{split.upper()}: {model_name}] RMSE={eval_rmse:.4f} | MAE={eval_mae:.4f} | "
-        f"Macro-MAE={eval_macro_mae:.4f} | max_len={max_length} ({strategy}, bucket={use_bucket}) | {inference_seconds:.1f}s"
+        f"Macro-MAE={eval_macro_mae:.4f} | max_len={max_length} ({strategy}) | {inference_seconds:.1f}s"
     )
     return meta
 
@@ -243,7 +231,6 @@ def evaluate_test_run(
     batch_size: int = 32,
     device: str | torch.device = "auto",
     fp16: Optional[bool] = None,
-    bucket_by_length: Optional[bool] = None,
     num_workers: int = 0,
     overwrite: bool = False,
     tokenizer=None,
@@ -258,7 +245,6 @@ def evaluate_test_run(
         batch_size=batch_size,
         device=device,
         fp16=fp16,
-        bucket_by_length=bucket_by_length,
         num_workers=num_workers,
         overwrite=overwrite,
         tokenizer=tokenizer,
@@ -266,7 +252,7 @@ def evaluate_test_run(
 
 
 def _count_tokens_bert(texts: list[str]) -> list[int]:
-    """Đếm số token BERT không cắt (truncation=False) phục vụ Error Analysis."""
+    """Đếm số token BERT không cắt (truncation=False)."""
     tok = AutoTokenizer.from_pretrained("bert-base-uncased")
     enc = tok(texts, padding=False, truncation=False, add_special_tokens=True)
     return [len(ids) for ids in enc["input_ids"]]
@@ -426,7 +412,6 @@ def main(argv=None) -> int:
         p.add_argument("--results-dir", default=None, help="Ghi đè thư mục xuất results/")
         p.add_argument("--batch-size", type=int, default=32)
         p.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
-        p.add_argument("--bucket-by-length", action="store_true", help="Bật gom batch theo độ dài khi suy luận")
         p.add_argument("--overwrite", action="store_true")
 
     p_text = sub.add_parser("text", help="Suy luận thử 1 câu review")
@@ -447,7 +432,6 @@ def main(argv=None) -> int:
             split=args.command,
             batch_size=args.batch_size,
             device=args.device,
-            bucket_by_length=True if args.bucket_by_length else None,
             overwrite=args.overwrite,
         )
         return 0

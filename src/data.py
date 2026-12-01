@@ -1,4 +1,4 @@
-"""Xử lý dữ liệu Yelp: làm sạch, chia tập phân tầng 60k, head_tail và DataLoader (Dynamic Padding + Length Bucketing)."""
+"""Xử lý dữ liệu Yelp: làm sạch, chia tập phân tầng 60k, head_tail và DataLoader (Dynamic Padding)."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from typing import Sequence
 import numpy as np
 import pandas as pd
 import torch
-from torch.utils.data import DataLoader, Dataset, Sampler
+from torch.utils.data import DataLoader, Dataset
 
 SPLITS = ("train", "val", "test")
 STARS = (1, 2, 3, 4, 5)
@@ -111,7 +111,6 @@ def prepare_splits(
 
     rng = np.random.default_rng(seed)
 
-    # Lượt 1: đếm phân phối sao gốc
     counts_by_star = {s: 0 for s in STARS}
     for row in _iter_clean_rows(review_path):
         counts_by_star[row["stars"]] += 1
@@ -119,7 +118,6 @@ def prepare_splits(
     if total_valid < n_samples:
         raise ValueError(f"Chỉ có {total_valid} review hợp lệ < n_samples={n_samples}")
 
-    # Chọn vị trí mẫu phân tầng theo tỉ lệ sao gốc
     weights = [counts_by_star[s] / total_valid for s in STARS]
     sample_per_star = dict(zip(STARS, _allocate_counts(n_samples, weights)))
     chosen = {
@@ -127,7 +125,6 @@ def prepare_splits(
         for s in STARS
     }
 
-    # Lượt 2: trích đúng các dòng đã chọn
     seen = {s: 0 for s in STARS}
     rows_by_star = {s: [] for s in STARS}
     for row in _iter_clean_rows(review_path):
@@ -136,7 +133,6 @@ def prepare_splits(
             rows_by_star[s].append(row)
         seen[s] += 1
 
-    # Chia từng mức sao theo ratios
     split_rows = {sp: [] for sp in SPLITS}
     for s in STARS:
         rows = [rows_by_star[s][i] for i in rng.permutation(len(rows_by_star[s]))]
@@ -145,7 +141,6 @@ def prepare_splits(
             split_rows[sp].extend(rows[pos : pos + count])
             pos += count
 
-    # Loại review ở Val/Test có text trùng với Train
     train_texts = {r["text"] for r in split_rows["train"]}
     dup_removed = {}
     for sp in ("val", "test"):
@@ -261,7 +256,7 @@ class ReviewDataset(Dataset):
 
 
 class BatchCollator:
-    """Collate callable (picklable trên Windows) thực hiện Dynamic Padding theo batch."""
+    """Collate callable thực hiện Dynamic Padding theo batch."""
 
     def __init__(self, tokenizer, max_length: int = 256, truncation_strategy: str = "tail"):
         self.tokenizer = tokenizer
@@ -285,55 +280,6 @@ class BatchCollator:
         }
 
 
-class LengthBucketBatchSampler(Sampler[list[int]]):
-    """Gom các review có độ dài gần nhau vào cùng batch để giảm padding thừa ở max_length=512."""
-
-    def __init__(
-        self,
-        lengths: Sequence[int],
-        batch_size: int,
-        *,
-        shuffle: bool = True,
-        mega_batch_mult: int = 50,
-        seed: int = 42,
-    ):
-        self.lengths = [int(x) for x in lengths]
-        self.batch_size = max(1, int(batch_size))
-        self.shuffle = bool(shuffle)
-        self.mega_batch_mult = max(1, int(mega_batch_mult))
-        self.seed = int(seed)
-        self._epoch = 0
-
-    def __len__(self) -> int:
-        return math.ceil(len(self.lengths) / self.batch_size) if self.lengths else 0
-
-    def __iter__(self):
-        n = len(self.lengths)
-        if n == 0:
-            return
-        if not self.shuffle:
-            # Sắp giảm dần theo độ dài: tối ưu tốc độ suy luận và phát hiện OOM ngay batch đầu
-            order = sorted(range(n), key=lambda i: self.lengths[i], reverse=True)
-            for pos in range(0, n, self.batch_size):
-                yield order[pos : pos + self.batch_size]
-            return
-
-        rng = np.random.default_rng(self.seed + self._epoch)
-        self._epoch += 1
-        perm = rng.permutation(n).tolist()
-        pool_size = self.batch_size * self.mega_batch_mult
-
-        batches: list[list[int]] = []
-        for start in range(0, n, pool_size):
-            pool = perm[start : start + pool_size]
-            pool.sort(key=lambda i: self.lengths[i], reverse=True)
-            for pos in range(0, len(pool), self.batch_size):
-                batches.append(pool[pos : pos + self.batch_size])
-
-        for b_idx in rng.permutation(len(batches)).tolist():
-            yield batches[b_idx]
-
-
 def create_split_loader(
     parquet_path: str | Path,
     tokenizer,
@@ -342,28 +288,13 @@ def create_split_loader(
     max_length: int = 256,
     truncation_strategy: str = "tail",
     shuffle: bool = False,
-    bucket_by_length: bool = False,
     num_workers: int = 0,
     seed: int = 42,
 ) -> DataLoader:
-    """Tạo DataLoader cho một file parquet đơn lẻ (hỗ trợ length-bucketed batching cho E2)."""
+    """Tạo DataLoader cho một file parquet đơn lẻ."""
     df = pd.read_parquet(parquet_path)
     dataset = ReviewDataset(df)
     collate_fn = BatchCollator(tokenizer, max_length=max_length, truncation_strategy=truncation_strategy)
-
-    if bucket_by_length:
-        approx_lengths = [len(t.split()) for t in dataset.texts]
-        batch_sampler = LengthBucketBatchSampler(
-            approx_lengths, batch_size=batch_size, shuffle=shuffle, seed=seed
-        )
-        return DataLoader(
-            dataset,
-            batch_sampler=batch_sampler,
-            num_workers=num_workers,
-            pin_memory=torch.cuda.is_available(),
-            collate_fn=collate_fn,
-        )
-
     generator = torch.Generator().manual_seed(seed) if shuffle else None
     return DataLoader(
         dataset,
@@ -383,7 +314,6 @@ def create_dataloaders(
     batch_size: int = 16,
     max_length: int = 256,
     truncation_strategy: str = "tail",
-    bucket_by_length: bool = False,
     num_workers: int = 0,
     seed: int = 42,
 ) -> tuple[DataLoader, DataLoader, DataLoader]:
@@ -393,7 +323,6 @@ def create_dataloaders(
         batch_size=batch_size,
         max_length=max_length,
         truncation_strategy=truncation_strategy,
-        bucket_by_length=bucket_by_length,
         num_workers=num_workers,
         seed=seed,
     )

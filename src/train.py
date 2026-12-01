@@ -1,520 +1,453 @@
+"""Đánh giá tập Val/Test, gộp bảng dự đoán, xuất model_summary.csv và suy luận nhanh.
+
+Ví dụ:
+    python -m src.evaluate val  --checkpoint checkpoints/roberta_v2/best_model.pt --model roberta_v2 --work-dir .
+    python -m src.evaluate test --checkpoint checkpoints/roberta_v2/best_model.pt --model roberta_v2 --work-dir /kaggle/working
+    python -m src.evaluate text --checkpoint checkpoints/roberta_v2/best_model.pt --text "Great food, slow service"
+"""
+
 from __future__ import annotations
 
 import argparse
 import contextlib
 import json
-import math
-import os
-import random
 import time
 import warnings
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Optional, Sequence
 
 import numpy as np
 import pandas as pd
 import torch
-from torch import nn
-from torch.nn import functional as F
-from transformers import get_linear_schedule_with_warmup
+from transformers import AutoConfig, AutoTokenizer
 
 from src import metrics
-from src.config import PRESETS, TrainConfig, get_config
-from src.data import create_split_loader
-from src.model import build_model, build_tokenizer, count_parameters
+from src.config import BACKBONES
+from src.data import create_split_loader, encode_batch
+from src.model import build_model, build_tokenizer
+from src.train import (
+    _build_pred_frame,
+    evaluate,
+    get_device,
+    load_checkpoint,
+    resolve_fp16,
+    resolve_split_id,
+    write_atomic,
+    write_json,
+)
 
 
-def set_seed(seed: int = 42, deterministic: bool = False) -> None:
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
-    if deterministic:
-        torch.backends.cudnn.deterministic = True
-        torch.backends.cudnn.benchmark = False
-
-
-def get_device(prefer: str = "auto") -> torch.device:
-    if prefer == "cpu":
-        return torch.device("cpu")
-    if prefer == "cuda":
-        if not torch.cuda.is_available():
-            raise RuntimeError("Yêu cầu device='cuda' nhưng máy không có CUDA.")
-        return torch.device("cuda")
-    if prefer == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    raise ValueError(f"device phải thuộc {{auto, cpu, cuda}}, nhận: {prefer!r}")
-
-
-def resolve_fp16(fp16: Optional[bool], device: torch.device) -> bool:
-    if fp16 is None:
-        return device.type == "cuda"
-    if fp16 and device.type != "cuda":
-        warnings.warn("fp16=True trên CPU; tự động tắt fp16.", UserWarning, stacklevel=2)
-        return False
-    return bool(fp16)
-
-
-def write_atomic(path: str | Path, write_fn: Callable[[str], None]) -> None:
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(path.name + ".tmp")
-    try:
-        write_fn(str(tmp_path))
-        os.replace(tmp_path, path)
-    except BaseException:
-        if tmp_path.exists():
-            tmp_path.unlink()
-        raise
-
-
-def write_json(path: str | Path, payload: dict) -> None:
-    write_atomic(
-        path,
-        lambda p: Path(p).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"),
-    )
-
-
-def save_checkpoint(path: str | Path, state: dict) -> None:
-    write_atomic(path, lambda p: torch.save(state, p))
-
-
-def load_checkpoint(path: str | Path, map_location="cpu") -> dict:
-    path = Path(path)
-    if not path.exists():
-        raise FileNotFoundError(f"Không tìm thấy checkpoint: {path}")
-    return torch.load(path, map_location=map_location, weights_only=True)
-
-
-def resolve_split_id(data_dir: str | Path | None) -> Optional[str]:
-    if not data_dir:
-        return None
-    stats_path = Path(data_dir) / "split_stats.json"
-    if not stats_path.exists():
-        return None
-    try:
-        sid = json.loads(stats_path.read_text(encoding="utf-8")).get("split_id")
-        return str(sid) if sid is not None else None
-    except Exception:
-        return None
-
-
-def _make_grad_scaler():
-    return torch.amp.GradScaler("cuda") if hasattr(torch.amp, "GradScaler") else torch.cuda.amp.GradScaler()
-
-
-def build_loss(name: str = "huber", delta: float = 1.0) -> nn.Module:
-    if name == "huber":
-        return nn.HuberLoss(delta=float(delta))
-    if name == "mse":
-        return nn.MSELoss()
-    raise ValueError(f"loss phải là 'huber' hoặc 'mse', nhận: {name!r}")
-
-
-def build_optimizer_and_scheduler(
-    model: nn.Module, lr: float, weight_decay: float, total_steps: int, warmup_ratio: float
-):
-    decay, no_decay = [], []
-    for p in model.parameters():
-        if p.requires_grad:
-            (no_decay if p.ndim <= 1 else decay).append(p)
-    optimizer = torch.optim.AdamW(
-        [{"params": decay, "weight_decay": weight_decay}, {"params": no_decay, "weight_decay": 0.0}],
-        lr=lr,
-    )
-    scheduler = get_linear_schedule_with_warmup(
-        optimizer, num_warmup_steps=math.ceil(warmup_ratio * total_steps), num_training_steps=total_steps
-    )
-    return optimizer, scheduler
-
-
-def train_one_epoch(
-    model: nn.Module,
-    loader,
-    optimizer,
-    scheduler,
-    loss_fn: nn.Module,
-    device: torch.device,
+def load_trained_model(
+    checkpoint_path: str | Path,
+    device: str | torch.device = "auto",
     *,
-    scaler=None,
-    fp16: bool = True,
-    grad_clip: Optional[float] = 1.0,
-    log_every: int = 250,
-    epoch: int = 1,
-    gradient_accumulation_steps: int = 1,
-    aux_cls_weight: float = 0.0,
-) -> dict:
-    model.train()
-    device = torch.device(device)
-    use_fp16 = scaler is not None or resolve_fp16(fp16, device)
-    autocast_ctx = torch.autocast("cuda", dtype=torch.float16) if use_fp16 else contextlib.nullcontext()
-    use_aux = float(aux_cls_weight) > 0.0
+    backbone_config=None,
+) -> tuple[torch.nn.Module, dict]:
+    """Dựng lại mô hình offline từ best_model.pt."""
+    ckpt = load_checkpoint(checkpoint_path, map_location="cpu")
+    run_config = ckpt.get("run_config")
+    model_state = ckpt.get("model_state_dict")
+    if run_config is None or model_state is None:
+        raise ValueError(f"Checkpoint {checkpoint_path} thiếu run_config hoặc model_state_dict.")
 
-    num_batches = len(loader)
-    accum_steps = max(1, int(gradient_accumulation_steps))
-    optimizer.zero_grad(set_to_none=True)
-    total_loss, total_samples, t0 = 0.0, 0, time.time()
+    backbone = run_config.get("backbone")
+    if backbone not in BACKBONES:
+        raise ValueError(f"Backbone trong checkpoint không hợp lệ: {backbone!r}")
 
-    for step, batch in enumerate(loader, start=1):
-        input_ids = batch["input_ids"].to(device, non_blocking=True)
-        attention_mask = batch["attention_mask"].to(device, non_blocking=True)
-        labels = batch["labels"].to(device, non_blocking=True)
-        n = int(labels.shape[0])
+    if backbone_config is None and ckpt.get("backbone_config"):
+        cfg_dict = dict(ckpt["backbone_config"])
+        cfg_dict.pop("model_type", None)
+        backbone_config = AutoConfig.for_model(BACKBONES[backbone]["model_type"], **cfg_dict)
+    elif backbone_config is None:
+        warnings.warn(
+            f"Checkpoint {checkpoint_path} không có backbone_config; tải AutoConfig.from_pretrained.",
+            UserWarning,
+            stacklevel=2,
+        )
+        backbone_config = AutoConfig.from_pretrained(BACKBONES[backbone]["hf_name"])
 
-        with autocast_ctx:
-            if use_aux:
-                preds, logits = model(input_ids=input_ids, attention_mask=attention_mask, return_aux=True)
-            else:
-                preds = model(input_ids=input_ids, attention_mask=attention_mask)
-                logits = None
+    model = build_model(
+        backbone,
+        pooling=run_config.get("pooling", "mean"),
+        dropout=float(run_config.get("dropout", 0.1)),
+        pretrained=False,
+        backbone_config=backbone_config,
+    )
+    model.load_state_dict(model_state)
+    dev = get_device(device) if isinstance(device, str) else device
+    model.eval().to(dev)
 
-        loss = loss_fn(preds.float(), labels)
-        if use_aux and logits is not None:
-            cls_targets = (labels.round().long() - 1).clamp(0, 4)
-            loss = loss + float(aux_cls_weight) * F.cross_entropy(logits.float(), cls_targets)
-
-        loss_val = float(loss.item())
-        if not math.isfinite(loss_val):
-            raise FloatingPointError(f"Loss không hữu hạn ({loss_val}) tại epoch {epoch}, step {step}")
-
-        window_start = ((step - 1) // accum_steps) * accum_steps
-        scaled_loss = loss / min(accum_steps, num_batches - window_start)
-        (scaler.scale(scaled_loss) if scaler is not None else scaled_loss).backward()
-
-        if step % accum_steps == 0 or step == num_batches:
-            skipped = False
-            if scaler is not None:
-                scaler.unscale_(optimizer)
-                if grad_clip:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
-                scale_before = scaler.get_scale()
-                scaler.step(optimizer)
-                scaler.update()
-                skipped = scaler.get_scale() < scale_before
-            else:
-                if grad_clip:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
-                optimizer.step()
-            if not skipped:
-                scheduler.step()
-            optimizer.zero_grad(set_to_none=True)
-
-        total_loss += loss_val * n
-        total_samples += n
-        if log_every and (step % log_every == 0 or step == num_batches):
-            avg_loss = total_loss / max(1, total_samples)
-            lr_now = scheduler.get_last_lr()[0] if scheduler is not None else optimizer.param_groups[0]["lr"]
-            print(f"  [Epoch {epoch} | Step {step}/{num_batches}] loss={avg_loss:.4f} | lr={lr_now:.2e} | {time.time() - t0:.1f}s")
-
-    return {"loss": float(total_loss / max(1, total_samples)), "seconds": float(time.time() - t0)}
-
-
-@torch.no_grad()
-def evaluate(
-    model: nn.Module,
-    loader,
-    device: torch.device,
-    *,
-    loss_fn: Optional[nn.Module] = None,
-    fp16: bool = True,
-) -> dict:
-    model.eval()
-    device = torch.device(device)
-    use_fp16 = resolve_fp16(fp16, device)
-    autocast_ctx = torch.autocast("cuda", dtype=torch.float16) if use_fp16 else contextlib.nullcontext()
-
-    raw_model = model.module if isinstance(model, nn.DataParallel) else model
-    has_aux = getattr(raw_model, "cls_head", None) is not None
-    aux_blend = float(getattr(raw_model, "aux_blend", 0.0)) if has_aux else 0.0
-    star_vals = torch.arange(1.0, 6.0, device=device, dtype=torch.float32) if has_aux else None
-
-    all_ids: list[str] = []
-    all_true: list[np.ndarray] = []
-    all_pred: list[np.ndarray] = []
-    all_reg: list[np.ndarray] = []
-    all_cls_exp: list[np.ndarray] = []
-    total_loss, total_samples = 0.0, 0
-
-    for batch in loader:
-        input_ids = batch["input_ids"].to(device, non_blocking=True)
-        attention_mask = batch["attention_mask"].to(device, non_blocking=True)
-        labels = batch["labels"].to(device, non_blocking=True)
-
-        with autocast_ctx:
-            if has_aux:
-                reg, logits = model(input_ids=input_ids, attention_mask=attention_mask, return_aux=True)
-            else:
-                reg = model(input_ids=input_ids, attention_mask=attention_mask)
-                logits = None
-
-        reg_f = reg.float()
-        if has_aux and logits is not None:
-            probs = torch.softmax(logits.float(), dim=-1)
-            cls_exp_f = (probs * star_vals).sum(dim=-1)
-            preds_f = (1.0 - aux_blend) * reg_f + aux_blend * cls_exp_f
-            all_reg.append(reg_f.cpu().numpy())
-            all_cls_exp.append(cls_exp_f.cpu().numpy())
-        else:
-            preds_f = reg_f
-
-        if loss_fn is not None:
-            total_loss += float(loss_fn(preds_f, labels).item()) * int(labels.shape[0])
-            total_samples += int(labels.shape[0])
-        all_ids.extend(batch["review_id"])
-        all_true.append(labels.cpu().numpy())
-        all_pred.append(preds_f.cpu().numpy())
-
-    y_true = np.concatenate(all_true) if all_true else np.array([], dtype=np.float32)
-    y_pred_raw = np.concatenate(all_pred) if all_pred else np.array([], dtype=np.float32)
-    per_star = metrics.per_star_metrics(y_true, y_pred_raw, clip=True)
-    out = {
-        "review_id": all_ids,
-        "y_true": y_true,
-        "y_pred_raw": y_pred_raw,
-        "rmse": float(metrics.rmse(y_true, y_pred_raw, clip=True)),
-        "mae": float(metrics.mae(y_true, y_pred_raw, clip=True)),
-        "macro_mae": float(per_star["macro_mae"]),
+    info = {
+        "run_name": run_config.get("run_name", backbone),
+        "backbone": backbone,
+        "epoch": ckpt.get("epoch"),
+        "val_rmse": ckpt.get("val_rmse"),
+        "run_config": run_config,
     }
-    if has_aux and all_reg:
-        out["y_pred_reg_raw"] = np.concatenate(all_reg)
-        out["y_pred_cls_exp"] = np.concatenate(all_cls_exp)
-    if loss_fn is not None:
-        out["loss"] = float(total_loss / max(1, total_samples))
+    return model, info
+
+
+def predict_texts(
+    texts: str | Sequence[str],
+    model: torch.nn.Module,
+    tokenizer,
+    *,
+    device: str | torch.device = "auto",
+    max_length: int = 256,
+    batch_size: int = 32,
+    truncation_strategy: str = "tail",
+    fp16: Optional[bool] = None,
+    clip: bool = True,
+    lowercase: bool = True,
+) -> float | np.ndarray:
+    """Suy luận điểm cho 1 chuỗi (-> float) hoặc danh sách chuỗi (-> np.ndarray)."""
+    single = isinstance(texts, str)
+    items = [texts] if single else list(texts)
+    if not items:
+        raise ValueError("Danh sách văn bản không được rỗng.")
+
+    dev = get_device(device) if isinstance(device, str) else device
+    use_fp16 = resolve_fp16(fp16, dev)
+    autocast_ctx = torch.autocast("cuda", dtype=torch.float16) if use_fp16 else contextlib.nullcontext()
+
+    was_training = model.training
+    model.eval().to(dev)
+    preds = []
+    try:
+        with torch.no_grad(), autocast_ctx:
+            for i in range(0, len(items), batch_size):
+                enc = encode_batch(
+                    items[i : i + batch_size],
+                    tokenizer,
+                    max_length=max_length,
+                    truncation_strategy=truncation_strategy,
+                    lowercase=lowercase,
+                )
+                out = model(
+                    input_ids=enc["input_ids"].to(dev),
+                    attention_mask=enc["attention_mask"].to(dev),
+                ).float().cpu().numpy()
+                preds.append(out)
+    finally:
+        if was_training:
+            model.train()
+
+    arr = np.concatenate(preds) if preds else np.array([], dtype=np.float64)
+    if clip:
+        arr = metrics.clip_scores(arr)
+    return float(arr[0]) if single else arr
+
+
+def evaluate_split_run(
+    checkpoint_path: str | Path,
+    model_name: str,
+    data_dir: str | Path,
+    results_dir: str | Path,
+    *,
+    split: str = "test",
+    batch_size: int = 32,
+    device: str | torch.device = "auto",
+    fp16: Optional[bool] = None,
+    num_workers: int = 0,
+    overwrite: bool = False,
+    tokenizer=None,
+) -> dict:
+    """Nạp best_model.pt, chấm điểm trên val.parquet hoặc test.parquet và giữ đúng thứ tự review_id."""
+    if split not in ("val", "test"):
+        raise ValueError(f"split phải là 'val' hoặc 'test', nhận: {split!r}")
+
+    preds_dir = Path(results_dir) / "preds"
+    csv_path = preds_dir / f"{model_name}_{split}.csv"
+    meta_path = preds_dir / f"{model_name}_{split}_meta.json"
+    if csv_path.exists() and not overwrite:
+        raise FileExistsError(f"Đã tồn tại {csv_path}. Truyền overwrite=True để ghi đè.")
+
+    dev = get_device(device) if isinstance(device, str) else device
+    use_fp16 = resolve_fp16(fp16, dev)
+    model, info = load_trained_model(checkpoint_path, device=dev)
+
+    run_cfg = info["run_config"]
+    max_length = int(run_cfg.get("max_length", 256))
+    strategy = run_cfg.get("truncation_strategy", "tail")
+    tok = tokenizer or build_tokenizer(info["backbone"])
+
+    parquet_path = Path(data_dir) / f"{split}.parquet"
+    canonical_ids = pd.read_parquet(parquet_path, columns=["review_id"])["review_id"].astype(str).tolist()
+    loader = create_split_loader(
+        parquet_path,
+        tok,
+        batch_size=batch_size,
+        max_length=max_length,
+        truncation_strategy=strategy,
+        shuffle=False,
+        num_workers=num_workers,
+    )
+
+    t0 = time.time()
+    res = evaluate(model, loader, dev, fp16=use_fp16)
+    if dev.type == "cuda":
+        torch.cuda.synchronize()
+    inference_seconds = float(time.time() - t0)
+
+    split_id = resolve_split_id(data_dir) or resolve_split_id(run_cfg.get("data_dir"))
+    df = _build_pred_frame(res, split_id, canonical_ids=canonical_ids)
+    write_atomic(csv_path, lambda p: df.to_csv(p, index=False))
+
+    eval_rmse = metrics.rmse(res["y_true"], res["y_pred_raw"], clip=True)
+    eval_mae = metrics.mae(res["y_true"], res["y_pred_raw"], clip=True)
+    eval_macro_mae = float(res["macro_mae"])
+    meta = {
+        "model": model_name,
+        "split": split,
+        "run_name": info["run_name"],
+        "backbone": info["backbone"],
+        "checkpoint_epoch": info["epoch"],
+        "max_length": max_length,
+        "truncation_strategy": strategy,
+        "n": len(df),
+        "rmse": eval_rmse,
+        "mae": eval_mae,
+        "macro_mae": eval_macro_mae,
+        "rmse_raw": metrics.rmse(res["y_true"], res["y_pred_raw"], clip=False),
+        "inference_seconds": inference_seconds,
+        "fp16": use_fp16,
+        "device": str(dev),
+        "split_id": split_id,
+    }
+    write_json(meta_path, meta)
+    print(
+        f"[{split.upper()}: {model_name}] RMSE={eval_rmse:.4f} | MAE={eval_mae:.4f} | "
+        f"Macro-MAE={eval_macro_mae:.4f} | max_len={max_length} ({strategy}) | {inference_seconds:.1f}s"
+    )
+    return meta
+
+
+def evaluate_test_run(
+    checkpoint_path: str | Path,
+    model_name: str,
+    data_dir: str | Path,
+    results_dir: str | Path,
+    *,
+    batch_size: int = 32,
+    device: str | torch.device = "auto",
+    fp16: Optional[bool] = None,
+    num_workers: int = 0,
+    overwrite: bool = False,
+    tokenizer=None,
+) -> dict:
+    """Wrapper tương thích ngược cho evaluate_split_run(..., split='test')."""
+    return evaluate_split_run(
+        checkpoint_path,
+        model_name,
+        data_dir,
+        results_dir,
+        split="test",
+        batch_size=batch_size,
+        device=device,
+        fp16=fp16,
+        num_workers=num_workers,
+        overwrite=overwrite,
+        tokenizer=tokenizer,
+    )
+
+
+def _count_tokens_bert(texts: list[str]) -> list[int]:
+    """Đếm số token BERT không cắt (truncation=False)."""
+    tok = AutoTokenizer.from_pretrained("bert-base-uncased")
+    enc = tok(texts, padding=False, truncation=False, add_special_tokens=True)
+    return [len(ids) for ids in enc["input_ids"]]
+
+
+def merge_test_predictions(
+    model_names: Sequence[str],
+    preds_dir: str | Path,
+    test_parquet: str | Path,
+    out_dir: str | Path,
+    *,
+    baseline_preds: Optional[str | Path | pd.DataFrame] = None,
+    overwrite: bool = False,
+    token_counter=None,
+) -> pd.DataFrame:
+    """Ghép dự đoán các mô hình (+ baseline) thành test_predictions.csv và bản _with_text.csv."""
+    if not model_names:
+        raise ValueError("model_names không được rỗng.")
+    preds_dir, out_dir = Path(preds_dir), Path(out_dir)
+
+    frames = [
+        pd.read_csv(preds_dir / f"{name}_test.csv", dtype={"review_id": str, "split_id": str})
+        for name in model_names
+    ]
+    ref_ids = frames[0]["review_id"].tolist()
+    ref_true = frames[0]["true_stars"].to_numpy(dtype=np.int64)
+    ref_split = frames[0]["split_id"].iloc[0]
+
+    for name, df in zip(model_names, frames):
+        if df["review_id"].tolist() != ref_ids:
+            raise ValueError(f"{name}_test.csv lệch thứ tự hoặc tập review_id.")
+        if not np.array_equal(df["true_stars"].to_numpy(dtype=np.int64), ref_true):
+            raise ValueError(f"{name}_test.csv lệch nhãn true_stars.")
+        sp = df["split_id"].iloc[0]
+        if (pd.notna(sp) or pd.notna(ref_split)) and str(sp) != str(ref_split):
+            raise ValueError(f"{name}_test.csv lệch split_id: {sp} != {ref_split}")
+
+    test_df = pd.read_parquet(test_parquet, columns=["review_id", "text"])
+    test_df["review_id"] = test_df["review_id"].astype(str)
+    text_map = dict(zip(test_df["review_id"], test_df["text"]))
+    texts_ordered = [text_map[rid] for rid in ref_ids]
+
+    counter = token_counter or _count_tokens_bert
+    out = pd.DataFrame({
+        "review_id": ref_ids,
+        "true_stars": ref_true,
+        "n_tokens": counter(texts_ordered),
+        "split_id": ref_split,
+    })
+
+    all_models = list(model_names)
+    if baseline_preds is not None:
+        base = (
+            pd.read_csv(baseline_preds, dtype={"review_id": str})
+            if isinstance(baseline_preds, (str, Path))
+            else baseline_preds.copy()
+        )
+        base["review_id"] = base["review_id"].astype(str)
+        if set(base["review_id"]) != set(ref_ids):
+            raise ValueError("baseline_preds không khớp tập review_id với các mô hình Transformer.")
+        base = base.set_index("review_id").loc[ref_ids].reset_index()
+        out["pred_baseline"] = base["pred_baseline"].to_numpy(dtype=np.float64)
+        all_models = ["baseline"] + all_models
+
+    for name, df in zip(model_names, frames):
+        out[f"pred_{name}"] = df["pred"].to_numpy(dtype=np.float64)
+    for name in all_models:
+        out[f"abs_err_{name}"] = (out["true_stars"] - out[f"pred_{name}"]).abs()
+
+    out_csv = out_dir / "test_predictions.csv"
+    out_text_csv = out_dir / "test_predictions_with_text.csv"
+    if not overwrite and (out_csv.exists() or out_text_csv.exists()):
+        raise FileExistsError(f"Đã tồn tại file dự đoán gộp trong {out_dir}. Truyền overwrite=True để ghi đè.")
+
+    with_text = out.copy()
+    with_text.insert(1, "text", texts_ordered)
+    write_atomic(out_csv, lambda p: out.to_csv(p, index=False))
+    write_atomic(out_text_csv, lambda p: with_text.to_csv(p, index=False))
     return out
 
 
-def _build_pred_frame(res: dict, split_id: Optional[str], canonical_ids: Optional[list[str]] = None) -> pd.DataFrame:
-    data = {
-        "review_id": res["review_id"],
-        "true_stars": res["y_true"].astype(int),
-        "pred_raw": res["y_pred_raw"],
-        "pred": metrics.clip_scores(res["y_pred_raw"]),
-        "split_id": split_id,
-    }
-    if "y_pred_reg_raw" in res and "y_pred_cls_exp" in res:
-        data["pred_reg_raw"] = res["y_pred_reg_raw"]
-        data["pred_cls_exp"] = res["y_pred_cls_exp"]
-    df = pd.DataFrame(data)
-    if canonical_ids is not None:
-        df = df.set_index("review_id").loc[canonical_ids].reset_index()
-    return df
+def export_model_summary(
+    preds_df: pd.DataFrame,
+    model_runs: dict[str, str],
+    results_dir: str | Path,
+    out_path: str | Path,
+    *,
+    train_parquet: Optional[str | Path] = None,
+    baseline_meta: Optional[dict] = None,
+) -> pd.DataFrame:
+    """Gom metadata các lần chạy + baseline + mean_predictor và ghi model_summary.csv."""
+    results_dir = Path(results_dir)
+    param_counts, train_sec, sec_per_ep, infer_sec, rmse_raw = {}, {}, {}, {}, {}
+    split_id = str(preds_df["split_id"].iloc[0]) if "split_id" in preds_df.columns else None
 
+    for model, run_name in model_runs.items():
+        run_meta = json.loads((results_dir / "runs" / run_name / "run_meta.json").read_text(encoding="utf-8"))
+        pred_meta = json.loads((results_dir / "preds" / f"{model}_test_meta.json").read_text(encoding="utf-8"))
+        param_counts[model] = run_meta.get("n_params")
+        train_sec[model] = run_meta.get("train_seconds")
+        sec_per_ep[model] = run_meta.get("epoch_seconds_mean")
+        infer_sec[model] = pred_meta.get("inference_seconds")
+        rmse_raw[model] = pred_meta.get("rmse_raw")
+        split_id = split_id or run_meta.get("split_id") or pred_meta.get("split_id")
 
-def fit(cfg: TrainConfig, *, overwrite: bool = False, resume: bool = False) -> dict:
-    ckpt_dir = Path(cfg.checkpoint_dir) / cfg.run_name
-    run_dir = Path(cfg.results_dir) / "runs" / cfg.run_name
-    preds_dir = Path(cfg.results_dir) / "preds"
-    best_ckpt_path = ckpt_dir / "best_model.pt"
-    last_ckpt_path = ckpt_dir / "last_model.pt"
+    models = list(model_runs.keys())
+    if "pred_baseline" in preds_df.columns:
+        models = ["baseline"] + models
+        bm = baseline_meta or {}
+        param_counts["baseline"] = bm.get("params_total", np.nan)
+        train_sec["baseline"] = bm.get("fit_seconds", bm.get("train_seconds", np.nan))
+        infer_sec["baseline"] = bm.get("inference_seconds", np.nan)
+        rmse_raw["baseline"] = bm.get("rmse_raw", np.nan)
 
-    if best_ckpt_path.exists() and not overwrite and not resume:
-        raise FileExistsError(f"Đã tồn tại {best_ckpt_path}. Dùng --overwrite hoặc --resume.")
-
-    set_seed(cfg.seed)
-    dev = get_device(cfg.device)
-    use_fp16 = resolve_fp16(cfg.fp16, dev)
-    split_id = resolve_split_id(cfg.data_dir)
-
-    if cfg.output_bias_init == "train_mean":
-        train_stars = pd.read_parquet(Path(cfg.data_dir) / "train.parquet", columns=["stars"])["stars"]
-        bias_init = float(train_stars.mean())
-    elif cfg.output_bias_init is not None:
-        bias_init = float(cfg.output_bias_init)
-    else:
-        bias_init = None
-
-    val_parquet = Path(cfg.data_dir) / "val.parquet"
-    val_canonical_ids = pd.read_parquet(val_parquet, columns=["review_id"])["review_id"].astype(str).tolist()
-
-    tok = build_tokenizer(cfg.backbone)
-    train_loader = create_split_loader(
-        Path(cfg.data_dir) / "train.parquet",
-        tok,
-        batch_size=cfg.batch_size,
-        max_length=cfg.max_length,
-        truncation_strategy=cfg.truncation_strategy,
-        shuffle=True,
-        bucket_by_length=cfg.bucket_by_length,
-        num_workers=cfg.num_workers,
-        seed=cfg.seed,
-    )
-    val_loader = create_split_loader(
-        val_parquet,
-        tok,
-        batch_size=cfg.batch_size * 2,
-        max_length=cfg.max_length,
-        truncation_strategy=cfg.truncation_strategy,
-        shuffle=False,
-        bucket_by_length=cfg.bucket_by_length,
-        num_workers=cfg.num_workers,
-        seed=cfg.seed,
+    summary = metrics.build_model_summary(
+        preds_df,
+        models,
+        rmse_raw_by_model=rmse_raw,
+        param_counts=param_counts,
+        train_seconds=train_sec,
+        seconds_per_epoch=sec_per_ep,
+        inference_seconds=infer_sec,
+        baseline_name="baseline",
+        split_id=split_id,
     )
 
-    base_model = build_model(
-        cfg.backbone,
-        pooling=cfg.pooling,
-        dropout=cfg.dropout,
-        pretrained=True,
-        output_bias_init=bias_init,
-        use_aux_cls=(cfg.aux_cls_weight > 0.0),
-        aux_blend=cfg.aux_blend,
-    )
-    n_params = int(count_parameters(base_model))
-    base_model.to(dev)
-    n_gpus = torch.cuda.device_count() if dev.type == "cuda" else 0
-    model = nn.DataParallel(base_model) if n_gpus > 1 else base_model
+    if train_parquet is not None:
+        train_mean = float(pd.read_parquet(train_parquet, columns=["stars"])["stars"].mean())
+        y_true = preds_df["true_stars"].to_numpy(dtype=np.float64)
+        mp = metrics.mean_predictor_metrics(y_true, train_mean)
+        mp_ps = metrics.per_star_metrics(y_true, np.full_like(y_true, train_mean), clip=True)
+        mp_row = pd.DataFrame([{
+            "model": "mean_predictor", "mae": mp["mae"], "rmse": mp["rmse"], "rmse_raw": mp["rmse_raw"],
+            "r2": np.nan, "pearson": np.nan, "spearman": np.nan, "macro_mae": mp_ps["macro_mae"],
+            "train_seconds": np.nan, "seconds_per_epoch": np.nan, "params_total": np.nan,
+            "rmse_reduction_vs_baseline_pct": np.nan, "inference_seconds": np.nan, "split_id": split_id,
+        }], columns=metrics.SUMMARY_COLUMNS)
+        summary = pd.concat([mp_row, summary], ignore_index=True)
 
-    updates_per_epoch = math.ceil(len(train_loader) / max(1, cfg.gradient_accumulation_steps))
-    total_steps = updates_per_epoch * cfg.epochs
-    optimizer, scheduler = build_optimizer_and_scheduler(
-        model, cfg.lr, cfg.weight_decay, total_steps, cfg.warmup_ratio
-    )
-    loss_fn = build_loss(cfg.loss, cfg.huber_delta)
-    scaler = _make_grad_scaler() if use_fp16 else None
-
-    start_epoch = 1
-    best_val_rmse = float("inf")
-    best_val_macro_mae = float("inf")
-    best_epoch = 0
-    history: list[dict] = []
-
-    if resume and last_ckpt_path.exists():
-        ckpt = load_checkpoint(last_ckpt_path, map_location="cpu")
-        base_model.load_state_dict(ckpt["model_state_dict"])
-        if "optimizer_state_dict" in ckpt:
-            optimizer.load_state_dict(ckpt["optimizer_state_dict"])
-        if "scheduler_state_dict" in ckpt:
-            scheduler.load_state_dict(ckpt["scheduler_state_dict"])
-        if scaler is not None and ckpt.get("scaler_state_dict"):
-            scaler.load_state_dict(ckpt["scaler_state_dict"])
-        start_epoch = int(ckpt.get("epoch", 0)) + 1
-        best_val_rmse = float(ckpt.get("best_val_rmse", float("inf")))
-        best_val_macro_mae = float(ckpt.get("best_val_macro_mae", float("inf")))
-        best_epoch = int(ckpt.get("best_epoch", 0))
-        history = list(ckpt.get("history", []))
-
-    print(
-        f"=== TRAIN {cfg.run_name} ({cfg.backbone}) | max_len={cfg.max_length} ({cfg.truncation_strategy}) | "
-        f"loss={cfg.loss} | aux={cfg.aux_cls_weight}/{cfg.aux_blend} | bucket={cfg.bucket_by_length} | "
-        f"batch={cfg.batch_size}x{cfg.gradient_accumulation_steps} | ep={cfg.epochs} | gpus={n_gpus} ==="
-    )
-
-    for epoch in range(start_epoch, cfg.epochs + 1):
-        tr = train_one_epoch(
-            model,
-            train_loader,
-            optimizer,
-            scheduler,
-            loss_fn,
-            dev,
-            scaler=scaler,
-            fp16=use_fp16,
-            grad_clip=cfg.grad_clip,
-            log_every=cfg.log_every,
-            epoch=epoch,
-            gradient_accumulation_steps=cfg.gradient_accumulation_steps,
-            aux_cls_weight=cfg.aux_cls_weight,
-        )
-        va = evaluate(model, val_loader, dev, loss_fn=loss_fn, fp16=use_fp16)
-        ep_row = {
-            "epoch": int(epoch),
-            "train_loss": float(tr["loss"]),
-            "val_loss": float(va["loss"]),
-            "val_rmse": float(va["rmse"]),
-            "val_mae": float(va["mae"]),
-            "val_macro_mae": float(va["macro_mae"]),
-            "epoch_seconds": float(tr["seconds"]),
-        }
-        history.append(ep_row)
-        print(
-            f"[{cfg.run_name}] Epoch {epoch}/{cfg.epochs} | train_loss={tr['loss']:.4f} | "
-            f"val_rmse={va['rmse']:.4f} | val_mae={va['mae']:.4f} | macro_mae={va['macro_mae']:.4f} | {tr['seconds']:.1f}s"
-        )
-
-        is_best = va["rmse"] < best_val_rmse
-        if is_best:
-            best_val_rmse = float(va["rmse"])
-            best_val_macro_mae = float(va["macro_mae"])
-            best_epoch = int(epoch)
-
-        ckpt_state = {
-            "epoch": int(epoch),
-            "best_epoch": int(best_epoch),
-            "best_val_rmse": float(best_val_rmse),
-            "best_val_macro_mae": float(best_val_macro_mae),
-            "val_rmse": float(va["rmse"]),
-            "val_mae": float(va["mae"]),
-            "val_macro_mae": float(va["macro_mae"]),
-            "run_config": json.loads(json.dumps(cfg.to_dict())),
-            "backbone_config": json.loads(json.dumps(base_model.backbone.config.to_dict())),
-            "model_state_dict": {k: v.cpu() for k, v in base_model.state_dict().items()},
-        }
-        if is_best:
-            save_checkpoint(best_ckpt_path, ckpt_state)
-            val_df = _build_pred_frame(va, split_id, canonical_ids=val_canonical_ids)
-            write_atomic(preds_dir / f"{cfg.run_name}_val.csv", lambda p: val_df.to_csv(p, index=False))
-            write_json(
-                preds_dir / f"{cfg.run_name}_val_meta.json",
-                {
-                    "model": cfg.run_name,
-                    "split": "val",
-                    "checkpoint_epoch": int(epoch),
-                    "rmse": float(va["rmse"]),
-                    "mae": float(va["mae"]),
-                    "macro_mae": float(va["macro_mae"]),
-                    "rmse_raw": float(metrics.rmse(va["y_true"], va["y_pred_raw"], clip=False)),
-                    "split_id": split_id,
-                },
-            )
-            print(f"  -> Saved new best_model.pt + {cfg.run_name}_val.csv (val_rmse={best_val_rmse:.4f})")
-
-        last_state = {
-            **ckpt_state,
-            "optimizer_state_dict": optimizer.state_dict(),
-            "scheduler_state_dict": scheduler.state_dict(),
-            "scaler_state_dict": scaler.state_dict() if scaler is not None else None,
-            "history": history,
-        }
-        save_checkpoint(last_ckpt_path, last_state)
-
-    train_seconds = float(sum(r["epoch_seconds"] for r in history))
-    epoch_seconds_mean = float(np.mean([r["epoch_seconds"] for r in history])) if history else 0.0
-    run_meta = {
-        "run_name": cfg.run_name,
-        "backbone": cfg.backbone,
-        "n_params": n_params,
-        "best_epoch": best_epoch,
-        "best_val_rmse": best_val_rmse,
-        "best_val_macro_mae": best_val_macro_mae,
-        "train_seconds": train_seconds,
-        "epoch_seconds_mean": epoch_seconds_mean,
-        "split_id": split_id,
-        "run_config": cfg.to_dict(),
-        "history": history,
-    }
-    write_json(run_dir / "run_meta.json", run_meta)
-    return run_meta
+    metrics.save_model_summary(summary, out_path)
+    return summary
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Huấn luyện mô hình hồi quy Transformer trên Yelp")
-    parser.add_argument("--preset", default="bert", choices=sorted(PRESETS))
-    parser.add_argument("--work-dir", default=".")
-    parser.add_argument("--set", dest="overrides", action="append", nargs="+", default=[])
-    parser.add_argument("--overwrite", action="store_true")
-    parser.add_argument("--resume", action="store_true")
+    parser = argparse.ArgumentParser(description="Đánh giá tập Val/Test hoặc suy luận nhanh bằng checkpoint")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    for cmd_name, desc in (
+        ("test", "Chạy đánh giá 1 checkpoint trên test.parquet"),
+        ("val", "Chạy đánh giá 1 checkpoint trên val.parquet"),
+    ):
+        p = sub.add_parser(cmd_name, help=desc)
+        p.add_argument("--checkpoint", required=True, help="Đường dẫn tới best_model.pt")
+        p.add_argument("--model", required=True, help="Tên mô hình xuất ra (vd: roberta_mse, roberta_v2)")
+        p.add_argument("--work-dir", default=".", help="Thư mục gốc chứa data/ và results/")
+        p.add_argument("--data-dir", default=None, help="Ghi đè thư mục chứa val.parquet/test.parquet")
+        p.add_argument("--results-dir", default=None, help="Ghi đè thư mục xuất results/")
+        p.add_argument("--batch-size", type=int, default=32)
+        p.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
+        p.add_argument("--overwrite", action="store_true")
+
+    p_text = sub.add_parser("text", help="Suy luận thử 1 câu review")
+    p_text.add_argument("--checkpoint", required=True, help="Đường dẫn tới best_model.pt")
+    p_text.add_argument("--text", required=True, help="Nội dung review cần dự đoán")
+    p_text.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
+
     args = parser.parse_args(argv)
+    if args.command in ("test", "val"):
+        work = Path(args.work_dir)
+        data_dir = Path(args.data_dir) if args.data_dir else work / "data"
+        results_dir = Path(args.results_dir) if args.results_dir else work / "results"
+        evaluate_split_run(
+            args.checkpoint,
+            args.model,
+            data_dir,
+            results_dir,
+            split=args.command,
+            batch_size=args.batch_size,
+            device=args.device,
+            overwrite=args.overwrite,
+        )
+        return 0
 
-    overrides = {}
-    for group in args.overrides:
-        for item in group:
-            if "=" not in item:
-                raise ValueError(f"--set phải có dạng key=value, nhận: {item!r}")
-            k, v = item.split("=", 1)
-            overrides[k] = v
-
-    cfg = get_config(preset=args.preset, work_dir=args.work_dir, overrides=overrides)
-    fit(cfg, overwrite=args.overwrite, resume=args.resume)
+    model, info = load_trained_model(args.checkpoint, device=args.device)
+    tok = build_tokenizer(info["backbone"])
+    run_cfg = info["run_config"]
+    score = predict_texts(
+        args.text,
+        model,
+        tok,
+        device=args.device,
+        max_length=int(run_cfg.get("max_length", 256)),
+        truncation_strategy=run_cfg.get("truncation_strategy", "tail"),
+    )
+    print(f"Model: {info['run_name']} ({info['backbone']}) | Dự đoán: {score:.3f}/5")
     return 0
 
 

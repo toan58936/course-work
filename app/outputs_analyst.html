@@ -1,0 +1,563 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Yelp Sentiment Regression — Output & Error Analyst</title>
+<style>
+  :root {
+    --bg: #f8fafc;
+    --card: #ffffff;
+    --ink: #0f172a;
+    --muted: #64748b;
+    --border: #e2e8f0;
+    --accent: #0f172a;
+    --green: #059669;
+    --green-bg: #ecfdf5;
+    --red: #dc2626;
+    --red-bg: #fef2f2;
+    --amber: #b45309;
+    --amber-bg: #fffbeb;
+    --blue: #0284c7;
+    --blue-bg: #f0f9ff;
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--ink);
+    margin: 0;
+    padding: 20px 20px 60px;
+    line-height: 1.5;
+  }
+  .wrap { max-width: 1260px; margin: 0 auto; }
+
+  /* Header */
+  .topbar {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start;
+    gap: 12px; margin-bottom: 18px;
+  }
+  h1 { margin: 0 0 4px; font-size: 24px; letter-spacing: -0.02em; }
+  .meta-line { font-size: 13px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 12px; }
+  .upload-btn {
+    display: inline-flex; align-items: center; gap: 6px; padding: 8px 12px;
+    background: var(--card); border: 1px solid #cbd5e1; border-radius: 8px;
+    font-size: 13px; font-weight: 600; color: var(--ink); cursor: pointer;
+  }
+  .upload-btn:hover { background: #f1f5f9; }
+
+  /* Tabs */
+  .tabs {
+    display: flex; flex-wrap: wrap; gap: 8px; border-bottom: 1px solid var(--border);
+    margin-bottom: 20px; padding-bottom: 10px;
+  }
+  .tab-btn {
+    padding: 9px 16px; border: 1px solid transparent; border-radius: 8px;
+    background: transparent; color: var(--muted); font-weight: 600; font-size: 14px; cursor: pointer;
+  }
+  .tab-btn:hover { background: #e2e8f0; color: var(--ink); }
+  .tab-btn.active { background: var(--accent); color: #fff; }
+  .tab-panel { display: none; }
+  .tab-panel.active { display: block; }
+
+  /* Cards & Grid */
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 18px; }
+  .kpi {
+    background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px;
+  }
+  .kpi .lbl { font-size: 12px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.03em; }
+  .kpi .val { font-size: 22px; font-weight: 700; margin-top: 4px; }
+  .kpi .sub { font-size: 12px; color: var(--muted); margin-top: 3px; }
+  .val-green { color: var(--green); }
+  .val-red { color: var(--red); }
+  .val-blue { color: var(--blue); }
+
+  .section {
+    background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+    padding: 16px 18px; margin-bottom: 18px;
+  }
+  .section h2 { margin: 0 0 4px; font-size: 16px; }
+  .section .desc { font-size: 13px; color: var(--muted); margin-bottom: 14px; }
+
+  /* Tables */
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { padding: 9px 10px; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; }
+  th { background: #f8fafc; font-weight: 700; color: #334155; font-size: 12px; }
+  tr:hover td { background: #f8fafc; }
+  tr.best-row td { background: var(--green-bg); font-weight: 600; }
+
+  /* Badges */
+  .badge { display: inline-block; padding: 3px 8px; border-radius: 999px; font-weight: 600; font-size: 11.5px; }
+  .b-ok { background: var(--green-bg); color: var(--green); }
+  .b-no { background: var(--red-bg); color: var(--red); }
+  .b-true { background: var(--accent); color: #fff; }
+  .b-err { background: #fee2e2; color: #991b1b; }
+  .b-tok { background: #e0f2fe; color: #075985; }
+  .b-cut { background: #fef3c7; color: #92400e; }
+
+  /* Figures Grid */
+  .fig-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(480px, 1fr)); gap: 16px; }
+  .fig-card {
+    background: #fff; border: 1px solid var(--border); border-radius: 10px; padding: 12px;
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .fig-card .fig-title { font-size: 13.5px; font-weight: 700; color: var(--ink); }
+  .fig-card img {
+    width: 100%; height: auto; border-radius: 6px; border: 1px solid #f1f5f9; cursor: zoom-in;
+  }
+
+  /* Inspector Controls & Cards */
+  .controls {
+    display: flex; flex-wrap: wrap; gap: 10px; background: var(--card); padding: 12px;
+    border-radius: 10px; border: 1px solid var(--border); margin-bottom: 14px; align-items: center;
+  }
+  select, input[type="text"], button.action {
+    padding: 7px 10px; border: 1px solid #cbd5e1; border-radius: 7px; font-size: 13px; background: #fff;
+  }
+  button.action { background: var(--accent); color: #fff; border: none; font-weight: 600; cursor: pointer; }
+  button.action:hover { background: #1e293b; }
+  .tax-bar {
+    display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; font-size: 12px;
+  }
+  .tax-pill {
+    background: #fff; border: 1px solid var(--border); padding: 4px 10px; border-radius: 999px; color: #334155;
+  }
+  .sample-card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+    padding: 14px 16px; margin-bottom: 12px;
+  }
+  .sample-meta { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 9px; font-size: 13px; }
+  .scores {
+    display: flex; flex-wrap: wrap; gap: 14px; font-size: 12.5px; color: #334155;
+    background: #f1f5f9; padding: 7px 10px; border-radius: 7px; margin-bottom: 10px;
+  }
+  .text-box { font-size: 14px; line-height: 1.62; white-space: pre-wrap; word-break: break-word; }
+  .cut-marker {
+    display: inline-block; background: var(--red); color: #fff; font-size: 11px; font-weight: 700;
+    padding: 1px 6px; border-radius: 4px; margin: 0 4px;
+  }
+  .tail { background: #fee2e2; color: #7f1d1d; padding: 1px 3px; border-radius: 3px; }
+  .tagger {
+    margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--border);
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12.5px;
+  }
+
+  /* Empty / Error State */
+  .alert {
+    background: var(--amber-bg); border: 1px solid #fcd34d; color: var(--amber);
+    padding: 16px; border-radius: 10px; margin-bottom: 16px; font-size: 14px;
+  }
+
+  /* Lightbox Modal */
+  .modal {
+    display: none; position: fixed; inset: 0; background: rgba(15, 23, 42, 0.85);
+    z-index: 999; align-items: center; justify-content: center; padding: 24px; cursor: zoom-out;
+  }
+  .modal.open { display: flex; }
+  .modal img { max-width: 96%; max-height: 92vh; border-radius: 8px; background: #fff; padding: 8px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <div>
+      <h1>Yelp Sentiment Regression — Output &amp; Error Analyst</h1>
+      <div class="meta-line" id="meta-line">Đang nạp dữ liệu từ <code>analysis_data.js</code>...</div>
+    </div>
+    <label class="upload-btn">
+      📂 Nạp analysis_payload.json
+      <input type="file" id="json-upload" accept=".json" style="display:none" />
+    </label>
+  </div>
+
+  <div id="missing-alert" class="alert" style="display:none;">
+    Chưa tìm thấy <code>analysis_data.js</code> cùng thư mục với file HTML này. Hãy chạy <b>Cell 5</b> trong notebook để sinh các file output vào <code>outputs/analysis/</code> rồi bấm <b>F5</b>, hoặc bấm nút <b>Nạp analysis_payload.json</b> ở góc phải.
+  </div>
+
+  <div class="tabs">
+    <button class="tab-btn active" data-tab="compare">1. So sánh Mô hình (Luồng 1)</button>
+    <button class="tab-btn" data-tab="diagnose">2. Chẩn đoán Lỗi &amp; Giả thuyết v2 (Luồng 2)</button>
+    <button class="tab-btn" data-tab="inspector">3. Soi Văn bản &amp; Gắn nhãn Taxonomy</button>
+  </div>
+
+  <!-- TAB 1: SO SÁNH MÔ HÌNH -->
+  <div id="tab-compare" class="tab-panel active">
+    <div class="kpis" id="kpi-compare"></div>
+
+    <div class="section">
+      <h2>Bảng so sánh đa chiều (5 trục đánh giá)</h2>
+      <div class="desc">Tổng hợp độ chính xác hồi quy, độ khớp theo ngưỡng sao, tương quan thứ hạng, tỷ lệ vượt biên thô (OOB) và chi phí suy luận.</div>
+      <div class="table-wrap"><table id="tbl-summary"></table></div>
+    </div>
+
+    <div class="section">
+      <h2>Kiểm định ý nghĩa thống kê — Paired Bootstrap (B = 2.000)</h2>
+      <div class="desc">Hiệu số ΔRMSE = RMSE(B) − RMSE(A). Nếu khoảng tin cậy 95% (95% CI) hoàn toàn nằm dưới 0, mức cải thiện có ý nghĩa thống kê.</div>
+      <div class="table-wrap"><table id="tbl-bootstrap"></table></div>
+    </div>
+
+    <div class="section">
+      <h2>Biểu đồ hiệu năng &amp; động lực huấn luyện</h2>
+      <div class="desc">Bấm vào từng biểu đồ để phóng to ảnh độ phân giải cao (300 DPI) do notebook xuất ra.</div>
+      <div class="fig-grid" id="figs-compare"></div>
+    </div>
+  </div>
+
+  <!-- TAB 2: CHẨN ĐOÁN LỖI ĐỊNH LƯỢNG -->
+  <div id="tab-diagnose" class="tab-panel">
+    <div class="kpis" id="kpi-diagnose"></div>
+
+    <div class="section">
+      <h2>Phân rã sai số RoBERTa-base theo từng mức sao (1★ – 5★)</h2>
+      <div class="desc">Đo RMSE, MAE và độ chệch có dấu (Mean Bias = Pred − True). Giá trị dương cho thấy mô hình có xu hướng đoán cao hơn thực tế.</div>
+      <div class="table-wrap"><table id="tbl-star"></table></div>
+    </div>
+
+    <div class="section">
+      <h2>Test RMSE theo nhóm độ dài token (Kiểm chứng điểm mù cắt 256 token)</h2>
+      <div class="desc">So sánh trực tiếp độ tăng sai số khi bài đánh giá vượt ngưỡng cắt <code>max_length = 256</code> của Tầng 2.</div>
+      <div class="table-wrap"><table id="tbl-length"></table></div>
+    </div>
+
+    <div class="section">
+      <h2>Biểu đồ phân tích lỗi định lượng</h2>
+      <div class="desc">Bấm vào từng biểu đồ để phóng to.</div>
+      <div class="fig-grid" id="figs-diagnose"></div>
+    </div>
+  </div>
+
+  <!-- TAB 3: SOI VĂN BẢN LỖI -->
+  <div id="tab-inspector" class="tab-panel">
+    <div class="controls">
+      <select id="f-cat">
+        <option value="worst_roberta">Top 120 sai nặng nhất (RoBERTa)</option>
+        <option value="truncated">Review bị cắt (&gt;256 tokens)</option>
+        <option value="consensus">Lỗi đồng thuận (&gt;2★ cả 3 Transformer)</option>
+        <option value="win_ridge">RoBERTa thắng áp đảo Ridge</option>
+        <option value="win_distil">RoBERTa thắng áp đảo DistilBERT</option>
+        <option value="all">Tất cả mẫu đã trích xuất</option>
+      </select>
+      <select id="f-star">
+        <option value="all">Mọi mức sao thật</option>
+        <option value="1">1★</option><option value="2">2★</option><option value="3">3★</option>
+        <option value="4">4★</option><option value="5">5★</option>
+      </select>
+      <select id="f-dir">
+        <option value="all">Mọi hướng lệch</option>
+        <option value="over">Đoán cao hơn thật (Pred &gt; True)</option>
+        <option value="under">Đoán thấp hơn thật (Pred &lt; True)</option>
+      </select>
+      <select id="f-labeled">
+        <option value="all">Mọi trạng thái nhãn</option>
+        <option value="unlabeled">Chưa gắn nhãn</option>
+        <option value="labeled">Đã gắn nhãn</option>
+      </select>
+      <input id="f-q" type="text" placeholder="Tìm từ khóa (vd: however, wait, sarcastic)..." style="flex:1; min-width:200px;" />
+      <span id="f-cnt" style="font-size:13px; color:#475569; font-weight:600;"></span>
+      <button class="action" id="btn-export">Xuất nhãn đã gắn (CSV)</button>
+    </div>
+
+    <div class="tax-bar" id="tax-summary"></div>
+    <div id="sample-list"></div>
+  </div>
+</div>
+
+<!-- Lightbox xem ảnh -->
+<div class="modal" id="img-modal" onclick="this.classList.remove('open')">
+  <img id="modal-img" src="" alt="Preview" />
+</div>
+
+<!-- Nạp file dữ liệu do Cell 5 xuất ra -->
+<script src="../outputs/analysis/analysis_data.js"></script>
+<script>
+const TAXONOMY = [
+  "",
+  "Truncation Loss (>256 tok)",
+  "Mixed Aspects (Khen/Chê lẫn)",
+  "Label Noise (Bấm nhầm sao)",
+  "Sarcasm / Mỉa mai",
+  "Short / Ambiguous",
+  "Khác"
+];
+const STORAGE_KEY = "yelp_output_analyst_labels_v1";
+let LABELS = JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}");
+let APP_DATA = null;
+
+function esc(s) {
+  return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+function fmt(v, digits = 4, suffix = "") {
+  if (v === null || v === undefined || Number.isNaN(v)) return "—";
+  return typeof v === "number" ? v.toFixed(digits) + suffix : String(v) + suffix;
+}
+function openZoom(src) {
+  document.getElementById("modal-img").src = src;
+  document.getElementById("img-modal").classList.add("open");
+}
+
+/* Chuyển tab */
+document.querySelectorAll(".tab-btn").forEach(btn => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+    document.querySelectorAll(".tab-panel").forEach(p => p.classList.remove("active"));
+    btn.classList.add("active");
+    document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
+  });
+});
+
+function renderAll(data) {
+  APP_DATA = data;
+  document.getElementById("missing-alert").style.display = "none";
+
+  const m = data.meta || {};
+  const k = data.kpis || {};
+  document.getElementById("meta-line").innerHTML = `
+    <span><b>Split ID:</b> <code>${esc(m.split_id || "N/A")}</code></span>
+    <span><b>Tập Test:</b> ${(m.n_test_samples || 0).toLocaleString()} reviews</span>
+    <span><b>Tokenizer:</b> ${esc(m.tokenizer_mode || "N/A")}</span>
+    <span><b>Cập nhật:</b> ${esc(m.generated_at || "")}</span>
+  `;
+
+  /* 1. KPI Luồng 1 */
+  document.getElementById("kpi-compare").innerHTML = `
+    <div class="kpi"><div class="lbl">Mô hình tốt nhất</div><div class="val val-green">${esc(k.best_model)}</div><div class="sub">Dẫn đầu Tầng 2</div></div>
+    <div class="kpi"><div class="lbl">Test RMSE tốt nhất</div><div class="val val-green">${fmt(k.best_rmse, 4)}</div><div class="sub">Giảm <b>${fmt(k.gain_vs_baseline_pct, 2, "%")}</b> so với TF-IDF+Ridge</div></div>
+    <div class="kpi"><div class="lbl">Test MAE tốt nhất</div><div class="val">${fmt(k.best_mae, 4)}★</div><div class="sub">Độ lệch tuyệt đối trung bình</div></div>
+    <div class="kpi"><div class="lbl">Độ khớp sát (≤ 0.5★)</div><div class="val val-blue">${fmt(k.within_05_pct, 2, "%")}</div><div class="sub">Tỷ lệ mẫu làm tròn đúng sao thật</div></div>
+    <div class="kpi"><div class="lbl">Tốc độ suy luận (RoBERTa)</div><div class="val">${fmt(k.ms_per_review, 2, " ms")}</div><div class="sub">Trung bình / 1 review trên tập Test</div></div>
+  `;
+
+  /* 2. Bảng so sánh đa chiều */
+  const sumRows = data.model_summary || [];
+  document.getElementById("tbl-summary").innerHTML = `
+    <thead><tr>
+      <th>Mô hình</th><th>Val RMSE</th><th>Test RMSE</th><th>Gen Gap</th><th>Test MAE</th>
+      <th>≤0.5★ (%)</th><th>≤1.0★ (%)</th><th>Pearson r</th><th>Spearman ρ</th>
+      <th>OOB Raw (%)</th><th>Params (M)</th><th>Ckpt (MB)</th><th>Train (phút)</th><th>ms/review</th>
+    </tr></thead>
+    <tbody>
+      ${sumRows.map(r => `
+        <tr class="${r.model_key === "roberta_mse" ? "best-row" : ""}">
+          <td><b>${esc(r.model)}</b></td>
+          <td>${fmt(r.val_rmse, 4)}</td>
+          <td><b>${fmt(r.test_rmse, 4)}</b></td>
+          <td>${r.gen_gap != null ? (r.gen_gap > 0 ? "+" : "") + fmt(r.gen_gap, 4) : "—"}</td>
+          <td>${fmt(r.test_mae, 4)}</td>
+          <td>${fmt(r["within_0.5_%"], 2, "%")}</td>
+          <td>${fmt(r["within_1.0_%"], 2, "%")}</td>
+          <td>${fmt(r.pearson_r, 4)}</td>
+          <td>${fmt(r.spearman_rho, 4)}</td>
+          <td>${fmt(r["oob_raw_%"], 2, "%")}</td>
+          <td>${fmt(r.n_params_M, 2)}</td>
+          <td>${fmt(r.ckpt_MB, 1)}</td>
+          <td>${fmt(r.train_min, 2)}</td>
+          <td>${fmt(r.ms_per_review, 3)}</td>
+        </tr>
+      `).join("")}
+    </tbody>
+  `;
+
+  /* 3. Bảng Paired Bootstrap */
+  const bootRows = data.bootstrap || [];
+  document.getElementById("tbl-bootstrap").innerHTML = `
+    <thead><tr>
+      <th>Cặp so sánh (B vs A)</th><th>ΔRMSE (B − A)</th><th>95% CI Low</th><th>95% CI High</th><th>p-value</th><th>Ý nghĩa thống kê (95%)</th>
+    </tr></thead>
+    <tbody>
+      ${bootRows.map(r => `
+        <tr>
+          <td><b>${esc(r.comparison)}</b></td>
+          <td style="color:${r.delta_rmse < 0 ? "var(--green)" : "var(--red)"}; font-weight:700;">${r.delta_rmse > 0 ? "+" : ""}${fmt(r.delta_rmse, 4)}</td>
+          <td>${fmt(r.ci_95_low, 4)}</td>
+          <td>${fmt(r.ci_95_high, 4)}</td>
+          <td>${esc(r.p_value)}</td>
+          <td><span class="badge ${r["significant_95%"] ? "b-ok" : "b-no"}">${r["significant_95%"] ? "Có ý nghĩa (95%)" : "Không rõ rệt"}</span></td>
+        </tr>
+      `).join("")}
+    </tbody>
+  `;
+
+  /* 4. KPI Luồng 2 (Chẩn đoán v2) */
+  const deltaSign = k.rmse_long_delta != null && k.rmse_long_delta > 0 ? "+" : "";
+  document.getElementById("kpi-diagnose").innerHTML = `
+    <div class="kpi"><div class="lbl">Review bị cắt (&gt;256 tokens)</div><div class="val">${fmt(k.pct_long_gt256, 1, "%")}</div><div class="sub">Tỷ lệ mẫu mất phần cuối ở Tầng 2</div></div>
+    <div class="kpi"><div class="lbl">RMSE ≤256 vs &gt;256 tokens</div><div class="val val-red">${fmt(k.rmse_short_le256, 4)} → ${fmt(k.rmse_long_gt256, 4)}</div><div class="sub">Chênh lệch: <b>${deltaSign}${fmt(k.rmse_long_delta, 4)}</b> (Bằng chứng max_len=512)</div></div>
+    <div class="kpi"><div class="lbl">Lỗi đồng thuận (&gt;2★ cả 3 model)</div><div class="val">${k.consensus_n ?? "—"} mẫu</div><div class="sub">Chiếm ${fmt(k.consensus_pct, 2, "%")} tập Test (Nghi vấn nhiễu nhãn)</div></div>
+    <div class="kpi"><div class="lbl">Top 1% lỗi nặng chiếm MSE</div><div class="val val-red">${fmt(k.top1_mse_share_pct, 1, "%")}</div><div class="sub">Tác động cực mạnh của ngoại lai (Bằng chứng HuberLoss)</div></div>
+    <div class="kpi"><div class="lbl">RoBERTa thắng áp đảo</div><div class="val val-blue">${k.wins_vs_ridge_n ?? 0} / ${k.wins_vs_distil_n ?? 0}</div><div class="sub">Mẫu đúng sát ≤0.35★ trước Ridge / DistilBERT</div></div>
+  `;
+
+  /* 5. Bảng phân rã theo mức sao */
+  const starRows = data.star_diagnostics || [];
+  document.getElementById("tbl-star").innerHTML = `
+    <thead><tr><th>Mức sao thật</th><th>Số mẫu Test</th><th>RoBERTa RMSE</th><th>RoBERTa MAE</th><th>Mean Bias (Pred − True)</th></tr></thead>
+    <tbody>
+      ${starRows.map(r => `
+        <tr>
+          <td><b>${r.true_stars}★</b></td>
+          <td>${(r.count || 0).toLocaleString()}</td>
+          <td><b>${fmt(r.roberta_rmse, 4)}</b></td>
+          <td>${fmt(r.roberta_mae, 4)}</td>
+          <td style="color:${r.roberta_bias >= 0 ? "var(--blue)" : "var(--red)"}; font-weight:600;">${r.roberta_bias > 0 ? "+" : ""}${fmt(r.roberta_bias, 4)}</td>
+        </tr>
+      `).join("")}
+    </tbody>
+  `;
+
+  /* 6. Bảng phân rã theo độ dài */
+  const lenRows = data.length_diagnostics || [];
+  document.getElementById("tbl-length").innerHTML = lenRows.length ? `
+    <thead><tr>
+      <th>Nhóm độ dài token</th><th>Số mẫu</th><th>Tỷ lệ</th>
+      <th>TF-IDF + Ridge</th><th>DistilBERT</th><th>BERT-base</th><th>RoBERTa-base</th>
+    </tr></thead>
+    <tbody>
+      ${lenRows.map(r => `
+        <tr class="${String(r.bucket).includes("cắt") || String(r.bucket).includes("Cắt") ? "best-row" : ""}" style="${String(r.bucket).includes("cắt") || String(r.bucket).includes("Cắt") ? "background:var(--red-bg);" : ""}">
+          <td><b>${esc(r.bucket)}</b></td>
+          <td>${(r.count || 0).toLocaleString()}</td>
+          <td>${fmt(r.pct, 1, "%")}</td>
+          <td>${fmt(r.rmse_baseline, 4)}</td>
+          <td>${fmt(r.rmse_distilbert_mse, 4)}</td>
+          <td>${fmt(r.rmse_bert_mse, 4)}</td>
+          <td><b>${fmt(r.rmse_roberta_mse, 4)}</b></td>
+        </tr>
+      `).join("")}
+    </tbody>
+  ` : `<tbody><tr><td style="text-align:left; color:var(--muted);">Chưa có dữ liệu độ dài token (hãy gắn file test.csv/test.parquet ở Cell 1).</td></tr></tbody>`;
+
+  /* 7. Biểu đồ PNG do Notebook xuất ra */
+  const figs = data.figures || [];
+  const renderFigs = (tabName, elId) => {
+    const items = figs.filter(f => f.tab === tabName);
+    document.getElementById(elId).innerHTML = items.length ? items.map(f => `
+      <div class="fig-card">
+        <div class="fig-title">${esc(f.title)}</div>
+        <img src="../outputs/analysis/${esc(f.path)}?t=${Date.now()}" alt="${esc(f.title)}"  onclick="openZoom(this.src)" />
+      </div>
+    `).join("") : `<div style="color:var(--muted); font-size:13px;">Chưa tìm thấy ảnh biểu đồ trong thư mục <code>figures/</code>.</div>`;
+  };
+  renderFigs("compare", "figs-compare");
+  renderFigs("diagnose", "figs-diagnose");
+
+  renderInspector();
+}
+
+/* Luồng 3: Soi văn bản & Gắn nhãn Taxonomy */
+function setLabel(id, val) {
+  if (val) LABELS[id] = val;
+  else delete LABELS[id];
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(LABELS));
+  renderTaxSummary();
+}
+
+function renderTaxSummary() {
+  const counts = {};
+  let total = 0;
+  Object.values(LABELS).forEach(v => {
+    if (v) { counts[v] = (counts[v] || 0) + 1; total++; }
+  });
+  const pills = Object.entries(counts).map(([k, v]) => `<span class="tax-pill"><b>${esc(k)}:</b> ${v}</span>`).join("");
+  document.getElementById("tax-summary").innerHTML = `
+    <span class="tax-pill" style="background:var(--accent); color:#fff;"><b>Tổng đã gắn nhãn:</b> ${total}</span>
+    ${pills || '<span class="tax-pill">Chưa có mẫu nào được gắn nhãn — chọn nguyên nhân lỗi ở từng thẻ review bên dưới.</span>'}
+  `;
+}
+
+function renderInspector() {
+  if (!APP_DATA) return;
+  renderTaxSummary();
+  const samples = APP_DATA.error_samples || [];
+  const cat = document.getElementById("f-cat").value;
+  const star = document.getElementById("f-star").value;
+  const dir = document.getElementById("f-dir").value;
+  const lblState = document.getElementById("f-labeled").value;
+  const q = document.getElementById("f-q").value.trim().toLowerCase();
+
+  const filtered = samples.filter(r => {
+    if (cat !== "all" && !(r.tags || []).includes(cat)) return false;
+    if (star !== "all" && String(r.true) !== star) return false;
+    if (dir === "over" && r.err <= 0) return false;
+    if (dir === "under" && r.err >= 0) return false;
+    if (lblState === "labeled" && !LABELS[r.id]) return false;
+    if (lblState === "unlabeled" && LABELS[r.id]) return false;
+    if (q && !(String(r.head) + " " + String(r.tail)).toLowerCase().includes(q)) return false;
+    return true;
+  });
+
+  document.getElementById("f-cnt").textContent = `Hiển thị ${filtered.length} / ${samples.length} mẫu`;
+  document.getElementById("sample-list").innerHTML = filtered.slice(0, 100).map((r, i) => {
+    const cur = LABELS[r.id] || "";
+    const opts = TAXONOMY.map(t => `<option value="${esc(t)}" ${t === cur ? "selected" : ""}>${esc(t || "-- Gắn loại lỗi --")}</option>`).join("");
+    const tailHtml = r.tail
+      ? `<span class="cut-marker">✂️ BỊ CẮT TỪ TOKEN 256</span><span class="tail">${esc(r.tail)}</span>`
+      : "";
+    return `
+      <div class="sample-card">
+        <div class="sample-meta">
+          <strong>#${i + 1}</strong> <code>${esc(r.id)}</code>
+          <span class="badge b-true">True: ${r.true}★</span>
+          <span class="badge b-err">RoBERTa: ${r.rob}★ (Lệch ${r.err > 0 ? "+" : ""}${r.err})</span>
+          <span class="badge b-tok">${r.tok} tokens</span>
+          ${r.tail ? '<span class="badge b-cut">Bị cắt đuôi</span>' : ""}
+        </div>
+        <div class="scores">
+          <span><b>TF-IDF+Ridge:</b> ${r.ridge}★</span>
+          <span><b>DistilBERT:</b> ${r.distil}★</span>
+          <span><b>BERT-base:</b> ${r.bert}★</span>
+          <span style="color:var(--green)"><b>RoBERTa-base:</b> ${r.rob}★</span>
+        </div>
+        <div class="text-box">${esc(r.head)}${tailHtml}</div>
+        <div class="tagger">
+          <span>Phân loại nguyên nhân:</span>
+          <select onchange="setLabel('${esc(r.id)}', this.value)">${opts}</select>
+        </div>
+      </div>
+    `;
+  }).join("");
+}
+
+/* Xuất CSV các nhãn đã gắn */
+document.getElementById("btn-export").addEventListener("click", () => {
+  if (!APP_DATA) return;
+  const rows = [["review_id", "true_stars", "roberta_pred", "error", "token_len", "error_type"]];
+  (APP_DATA.error_samples || []).forEach(r => {
+    if (LABELS[r.id]) {
+      const safeType = String(LABELS[r.id]).replace(/"/g, '""');
+      rows.push([r.id, r.true, r.rob, r.err, r.tok, `"${safeType}"`]);
+    }
+  });
+  const blob = new Blob(["\uFEFF" + rows.map(x => x.join(",")).join("\n")], { type: "text/csv;charset=utf-8;" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "error_taxonomy_labels.csv";
+  a.click();
+});
+
+/* Nạp thủ công JSON nếu cần */
+document.getElementById("json-upload").addEventListener("change", (ev) => {
+  const file = ev.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = (e) => {
+    try { renderAll(JSON.parse(e.target.result)); }
+    catch (err) { alert("File JSON không hợp lệ: " + err.message); }
+  };
+  reader.readAsText(file, "utf-8");
+});
+
+["f-cat", "f-star", "f-dir", "f-labeled"].forEach(id => document.getElementById(id).addEventListener("change", renderInspector));
+document.getElementById("f-q").addEventListener("input", renderInspector);
+
+/* Khởi chạy tự động từ analysis_data.js */
+if (window.ANALYSIS_DATA) {
+  renderAll(window.ANALYSIS_DATA);
+} else {
+  document.getElementById("missing-alert").style.display = "block";
+  document.getElementById("meta-line").textContent = "Chưa có dữ liệu (chờ chạy Cell 5 trong notebook).";
+}
+</script>
+</body>
+</html>
