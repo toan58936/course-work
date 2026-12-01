@@ -1,5 +1,3 @@
-
-
 from __future__ import annotations
 
 import argparse
@@ -17,6 +15,7 @@ import numpy as np
 import pandas as pd
 import torch
 from torch import nn
+from torch.nn import functional as F
 from transformers import get_linear_schedule_with_warmup
 
 from src import metrics
@@ -143,11 +142,13 @@ def train_one_epoch(
     log_every: int = 250,
     epoch: int = 1,
     gradient_accumulation_steps: int = 1,
+    aux_cls_weight: float = 0.0,
 ) -> dict:
     model.train()
     device = torch.device(device)
     use_fp16 = scaler is not None or resolve_fp16(fp16, device)
     autocast_ctx = torch.autocast("cuda", dtype=torch.float16) if use_fp16 else contextlib.nullcontext()
+    use_aux = float(aux_cls_weight) > 0.0
 
     num_batches = len(loader)
     accum_steps = max(1, int(gradient_accumulation_steps))
@@ -161,8 +162,17 @@ def train_one_epoch(
         n = int(labels.shape[0])
 
         with autocast_ctx:
-            preds = model(input_ids=input_ids, attention_mask=attention_mask)
+            if use_aux:
+                preds, logits = model(input_ids=input_ids, attention_mask=attention_mask, return_aux=True)
+            else:
+                preds = model(input_ids=input_ids, attention_mask=attention_mask)
+                logits = None
+
         loss = loss_fn(preds.float(), labels)
+        if use_aux and logits is not None:
+            cls_targets = (labels.round().long() - 1).clamp(0, 4)
+            loss = loss + float(aux_cls_weight) * F.cross_entropy(logits.float(), cls_targets)
+
         loss_val = float(loss.item())
         if not math.isfinite(loss_val):
             raise FloatingPointError(f"Loss không hữu hạn ({loss_val}) tại epoch {epoch}, step {step}")
@@ -213,18 +223,40 @@ def evaluate(
     use_fp16 = resolve_fp16(fp16, device)
     autocast_ctx = torch.autocast("cuda", dtype=torch.float16) if use_fp16 else contextlib.nullcontext()
 
+    raw_model = model.module if isinstance(model, nn.DataParallel) else model
+    has_aux = getattr(raw_model, "cls_head", None) is not None
+    aux_blend = float(getattr(raw_model, "aux_blend", 0.0)) if has_aux else 0.0
+    star_vals = torch.arange(1.0, 6.0, device=device, dtype=torch.float32) if has_aux else None
+
     all_ids: list[str] = []
     all_true: list[np.ndarray] = []
     all_pred: list[np.ndarray] = []
+    all_reg: list[np.ndarray] = []
+    all_cls_exp: list[np.ndarray] = []
     total_loss, total_samples = 0.0, 0
 
     for batch in loader:
         input_ids = batch["input_ids"].to(device, non_blocking=True)
         attention_mask = batch["attention_mask"].to(device, non_blocking=True)
         labels = batch["labels"].to(device, non_blocking=True)
+
         with autocast_ctx:
-            preds = model(input_ids=input_ids, attention_mask=attention_mask)
-        preds_f = preds.float()
+            if has_aux:
+                reg, logits = model(input_ids=input_ids, attention_mask=attention_mask, return_aux=True)
+            else:
+                reg = model(input_ids=input_ids, attention_mask=attention_mask)
+                logits = None
+
+        reg_f = reg.float()
+        if has_aux and logits is not None:
+            probs = torch.softmax(logits.float(), dim=-1)
+            cls_exp_f = (probs * star_vals).sum(dim=-1)
+            preds_f = (1.0 - aux_blend) * reg_f + aux_blend * cls_exp_f
+            all_reg.append(reg_f.cpu().numpy())
+            all_cls_exp.append(cls_exp_f.cpu().numpy())
+        else:
+            preds_f = reg_f
+
         if loss_fn is not None:
             total_loss += float(loss_fn(preds_f, labels).item()) * int(labels.shape[0])
             total_samples += int(labels.shape[0])
@@ -234,21 +266,44 @@ def evaluate(
 
     y_true = np.concatenate(all_true) if all_true else np.array([], dtype=np.float32)
     y_pred_raw = np.concatenate(all_pred) if all_pred else np.array([], dtype=np.float32)
+    per_star = metrics.per_star_metrics(y_true, y_pred_raw, clip=True)
     out = {
         "review_id": all_ids,
         "y_true": y_true,
         "y_pred_raw": y_pred_raw,
         "rmse": float(metrics.rmse(y_true, y_pred_raw, clip=True)),
         "mae": float(metrics.mae(y_true, y_pred_raw, clip=True)),
+        "macro_mae": float(per_star["macro_mae"]),
     }
+    if has_aux and all_reg:
+        out["y_pred_reg_raw"] = np.concatenate(all_reg)
+        out["y_pred_cls_exp"] = np.concatenate(all_cls_exp)
     if loss_fn is not None:
         out["loss"] = float(total_loss / max(1, total_samples))
     return out
 
 
+def _build_pred_frame(res: dict, split_id: Optional[str], canonical_ids: Optional[list[str]] = None) -> pd.DataFrame:
+    data = {
+        "review_id": res["review_id"],
+        "true_stars": res["y_true"].astype(int),
+        "pred_raw": res["y_pred_raw"],
+        "pred": metrics.clip_scores(res["y_pred_raw"]),
+        "split_id": split_id,
+    }
+    if "y_pred_reg_raw" in res and "y_pred_cls_exp" in res:
+        data["pred_reg_raw"] = res["y_pred_reg_raw"]
+        data["pred_cls_exp"] = res["y_pred_cls_exp"]
+    df = pd.DataFrame(data)
+    if canonical_ids is not None:
+        df = df.set_index("review_id").loc[canonical_ids].reset_index()
+    return df
+
+
 def fit(cfg: TrainConfig, *, overwrite: bool = False, resume: bool = False) -> dict:
     ckpt_dir = Path(cfg.checkpoint_dir) / cfg.run_name
     run_dir = Path(cfg.results_dir) / "runs" / cfg.run_name
+    preds_dir = Path(cfg.results_dir) / "preds"
     best_ckpt_path = ckpt_dir / "best_model.pt"
     last_ckpt_path = ckpt_dir / "last_model.pt"
 
@@ -258,6 +313,7 @@ def fit(cfg: TrainConfig, *, overwrite: bool = False, resume: bool = False) -> d
     set_seed(cfg.seed)
     dev = get_device(cfg.device)
     use_fp16 = resolve_fp16(cfg.fp16, dev)
+    split_id = resolve_split_id(cfg.data_dir)
 
     if cfg.output_bias_init == "train_mean":
         train_stars = pd.read_parquet(Path(cfg.data_dir) / "train.parquet", columns=["stars"])["stars"]
@@ -267,6 +323,9 @@ def fit(cfg: TrainConfig, *, overwrite: bool = False, resume: bool = False) -> d
     else:
         bias_init = None
 
+    val_parquet = Path(cfg.data_dir) / "val.parquet"
+    val_canonical_ids = pd.read_parquet(val_parquet, columns=["review_id"])["review_id"].astype(str).tolist()
+
     tok = build_tokenizer(cfg.backbone)
     train_loader = create_split_loader(
         Path(cfg.data_dir) / "train.parquet",
@@ -275,16 +334,18 @@ def fit(cfg: TrainConfig, *, overwrite: bool = False, resume: bool = False) -> d
         max_length=cfg.max_length,
         truncation_strategy=cfg.truncation_strategy,
         shuffle=True,
+        bucket_by_length=cfg.bucket_by_length,
         num_workers=cfg.num_workers,
         seed=cfg.seed,
     )
     val_loader = create_split_loader(
-        Path(cfg.data_dir) / "val.parquet",
+        val_parquet,
         tok,
         batch_size=cfg.batch_size * 2,
         max_length=cfg.max_length,
         truncation_strategy=cfg.truncation_strategy,
         shuffle=False,
+        bucket_by_length=cfg.bucket_by_length,
         num_workers=cfg.num_workers,
         seed=cfg.seed,
     )
@@ -295,6 +356,8 @@ def fit(cfg: TrainConfig, *, overwrite: bool = False, resume: bool = False) -> d
         dropout=cfg.dropout,
         pretrained=True,
         output_bias_init=bias_init,
+        use_aux_cls=(cfg.aux_cls_weight > 0.0),
+        aux_blend=cfg.aux_blend,
     )
     n_params = int(count_parameters(base_model))
     base_model.to(dev)
@@ -311,6 +374,7 @@ def fit(cfg: TrainConfig, *, overwrite: bool = False, resume: bool = False) -> d
 
     start_epoch = 1
     best_val_rmse = float("inf")
+    best_val_macro_mae = float("inf")
     best_epoch = 0
     history: list[dict] = []
 
@@ -325,12 +389,14 @@ def fit(cfg: TrainConfig, *, overwrite: bool = False, resume: bool = False) -> d
             scaler.load_state_dict(ckpt["scaler_state_dict"])
         start_epoch = int(ckpt.get("epoch", 0)) + 1
         best_val_rmse = float(ckpt.get("best_val_rmse", float("inf")))
+        best_val_macro_mae = float(ckpt.get("best_val_macro_mae", float("inf")))
         best_epoch = int(ckpt.get("best_epoch", 0))
         history = list(ckpt.get("history", []))
 
     print(
         f"=== TRAIN {cfg.run_name} ({cfg.backbone}) | max_len={cfg.max_length} ({cfg.truncation_strategy}) | "
-        f"loss={cfg.loss} | batch={cfg.batch_size}x{cfg.gradient_accumulation_steps} | gpus={n_gpus} ==="
+        f"loss={cfg.loss} | aux={cfg.aux_cls_weight}/{cfg.aux_blend} | bucket={cfg.bucket_by_length} | "
+        f"batch={cfg.batch_size}x{cfg.gradient_accumulation_steps} | ep={cfg.epochs} | gpus={n_gpus} ==="
     )
 
     for epoch in range(start_epoch, cfg.epochs + 1):
@@ -347,6 +413,7 @@ def fit(cfg: TrainConfig, *, overwrite: bool = False, resume: bool = False) -> d
             log_every=cfg.log_every,
             epoch=epoch,
             gradient_accumulation_steps=cfg.gradient_accumulation_steps,
+            aux_cls_weight=cfg.aux_cls_weight,
         )
         va = evaluate(model, val_loader, dev, loss_fn=loss_fn, fp16=use_fp16)
         ep_row = {
@@ -355,32 +422,51 @@ def fit(cfg: TrainConfig, *, overwrite: bool = False, resume: bool = False) -> d
             "val_loss": float(va["loss"]),
             "val_rmse": float(va["rmse"]),
             "val_mae": float(va["mae"]),
+            "val_macro_mae": float(va["macro_mae"]),
             "epoch_seconds": float(tr["seconds"]),
         }
         history.append(ep_row)
         print(
             f"[{cfg.run_name}] Epoch {epoch}/{cfg.epochs} | train_loss={tr['loss']:.4f} | "
-            f"val_rmse={va['rmse']:.4f} | val_mae={va['mae']:.4f} | {tr['seconds']:.1f}s"
+            f"val_rmse={va['rmse']:.4f} | val_mae={va['mae']:.4f} | macro_mae={va['macro_mae']:.4f} | {tr['seconds']:.1f}s"
         )
 
         is_best = va["rmse"] < best_val_rmse
         if is_best:
             best_val_rmse = float(va["rmse"])
+            best_val_macro_mae = float(va["macro_mae"])
             best_epoch = int(epoch)
 
         ckpt_state = {
             "epoch": int(epoch),
             "best_epoch": int(best_epoch),
             "best_val_rmse": float(best_val_rmse),
+            "best_val_macro_mae": float(best_val_macro_mae),
             "val_rmse": float(va["rmse"]),
             "val_mae": float(va["mae"]),
+            "val_macro_mae": float(va["macro_mae"]),
             "run_config": json.loads(json.dumps(cfg.to_dict())),
             "backbone_config": json.loads(json.dumps(base_model.backbone.config.to_dict())),
             "model_state_dict": {k: v.cpu() for k, v in base_model.state_dict().items()},
         }
         if is_best:
             save_checkpoint(best_ckpt_path, ckpt_state)
-            print(f"  -> Saved new best_model.pt (val_rmse={best_val_rmse:.4f})")
+            val_df = _build_pred_frame(va, split_id, canonical_ids=val_canonical_ids)
+            write_atomic(preds_dir / f"{cfg.run_name}_val.csv", lambda p: val_df.to_csv(p, index=False))
+            write_json(
+                preds_dir / f"{cfg.run_name}_val_meta.json",
+                {
+                    "model": cfg.run_name,
+                    "split": "val",
+                    "checkpoint_epoch": int(epoch),
+                    "rmse": float(va["rmse"]),
+                    "mae": float(va["mae"]),
+                    "macro_mae": float(va["macro_mae"]),
+                    "rmse_raw": float(metrics.rmse(va["y_true"], va["y_pred_raw"], clip=False)),
+                    "split_id": split_id,
+                },
+            )
+            print(f"  -> Saved new best_model.pt + {cfg.run_name}_val.csv (val_rmse={best_val_rmse:.4f})")
 
         last_state = {
             **ckpt_state,
@@ -393,13 +479,13 @@ def fit(cfg: TrainConfig, *, overwrite: bool = False, resume: bool = False) -> d
 
     train_seconds = float(sum(r["epoch_seconds"] for r in history))
     epoch_seconds_mean = float(np.mean([r["epoch_seconds"] for r in history])) if history else 0.0
-    split_id = resolve_split_id(cfg.data_dir)
     run_meta = {
         "run_name": cfg.run_name,
         "backbone": cfg.backbone,
         "n_params": n_params,
         "best_epoch": best_epoch,
         "best_val_rmse": best_val_rmse,
+        "best_val_macro_mae": best_val_macro_mae,
         "train_seconds": train_seconds,
         "epoch_seconds_mean": epoch_seconds_mean,
         "split_id": split_id,

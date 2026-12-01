@@ -1,4 +1,4 @@
-"""Kiến trúc hồi quy văn bản: Pretrained Transformer Encoder + Pooling + Linear(H -> 1)."""
+"""Kiến trúc hồi quy văn bản: Pretrained Transformer Encoder + Pooling + Linear(H -> 1) [+ Aux 5-class]."""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ def cls_pool(last_hidden_state: torch.Tensor) -> torch.Tensor:
 
 
 class TextRegressor(nn.Module):
-    """Transformer backbone (full fine-tune) + mean/cls pooling + Dropout + Linear(H -> 1)."""
+    """Transformer backbone (full fine-tune) + pooling + regression head [+ optional 5-class aux head]."""
 
     def __init__(
         self,
@@ -33,6 +33,8 @@ class TextRegressor(nn.Module):
         pooling: str = "mean",
         dropout: float = 0.1,
         output_bias_init: Optional[float] = None,
+        use_aux_cls: bool = False,
+        aux_blend: float = 0.0,
     ):
         super().__init__()
         if pooling not in ("mean", "cls"):
@@ -40,15 +42,40 @@ class TextRegressor(nn.Module):
         self.backbone = backbone
         self.pooling = pooling
         self.dropout = nn.Dropout(dropout)
-        self.head = nn.Linear(backbone.config.hidden_size, 1)
+        hidden_size = backbone.config.hidden_size
+        self.head = nn.Linear(hidden_size, 1)
         if output_bias_init is not None:
             with torch.no_grad():
                 self.head.bias.fill_(float(output_bias_init))
 
-    def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor:
+        self.aux_blend = float(aux_blend) if use_aux_cls else 0.0
+        if use_aux_cls:
+            self.cls_head: Optional[nn.Linear] = nn.Linear(hidden_size, 5)
+            self.register_buffer("star_values", torch.arange(1.0, 6.0, dtype=torch.float32))
+        else:
+            self.cls_head = None
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        return_aux: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         hidden = self.backbone(input_ids=input_ids, attention_mask=attention_mask).last_hidden_state
         pooled = mean_pool(hidden, attention_mask) if self.pooling == "mean" else cls_pool(hidden)
-        return self.head(self.dropout(pooled)).squeeze(-1)
+        feat = self.dropout(pooled)
+        reg = self.head(feat).squeeze(-1)
+
+        if self.cls_head is None:
+            return reg
+        logits = self.cls_head(feat)
+        if return_aux:
+            return reg, logits
+        if self.aux_blend > 0.0:
+            probs = torch.softmax(logits.float(), dim=-1)
+            cls_exp = (probs * self.star_values.to(probs.dtype)).sum(dim=-1)
+            return (1.0 - self.aux_blend) * reg.float() + self.aux_blend * cls_exp
+        return reg
 
 
 def _backbone_spec(backbone: str) -> dict:
@@ -65,6 +92,8 @@ def build_model(
     pretrained: bool = True,
     backbone_config=None,
     output_bias_init: Optional[float] = None,
+    use_aux_cls: bool = False,
+    aux_blend: float = 0.0,
 ) -> TextRegressor:
     """Dựng TextRegressor cho bert / distilbert / roberta (bỏ pooler thừa nếu có)."""
     spec = _backbone_spec(backbone)
@@ -76,7 +105,14 @@ def build_model(
         cfg = backbone_config or AutoConfig.from_pretrained(spec["hf_name"])
         encoder = AutoModel.from_config(cfg, **extra)
 
-    return TextRegressor(encoder, pooling=pooling, dropout=dropout, output_bias_init=output_bias_init)
+    return TextRegressor(
+        encoder,
+        pooling=pooling,
+        dropout=dropout,
+        output_bias_init=output_bias_init,
+        use_aux_cls=use_aux_cls,
+        aux_blend=aux_blend,
+    )
 
 
 def build_tokenizer(backbone: str = "bert"):

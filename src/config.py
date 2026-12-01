@@ -19,6 +19,43 @@ PRESETS: dict[str, dict[str, Any]] = {
     "bert_mse": {"run_name": "bert_mse", "backbone": "bert", "loss": "mse"},
     "distilbert": {"run_name": "distilbert", "backbone": "distilbert", "loss": "huber"},
     "roberta": {"run_name": "roberta", "backbone": "roberta", "loss": "huber"},
+    "roberta_mse": {"run_name": "roberta_mse", "backbone": "roberta", "loss": "mse"},
+    # Bộ Ablation đơn biến (mỗi preset chỉ đổi 1 thành phần so với roberta_mse)
+    "roberta_e1": {
+        "run_name": "roberta_e1_head_tail",
+        "backbone": "roberta",
+        "loss": "mse",
+        "truncation_strategy": "head_tail",
+    },
+    "roberta_e2": {
+        "run_name": "roberta_e2_len512",
+        "backbone": "roberta",
+        "loss": "mse",
+        "max_length": 512,
+        "truncation_strategy": "head_tail",
+        "batch_size": 8,
+        "gradient_accumulation_steps": 2,
+        "bucket_by_length": True,
+    },
+    "roberta_e3": {
+        "run_name": "roberta_e3_ep5",
+        "backbone": "roberta",
+        "loss": "mse",
+        "epochs": 5,
+    },
+    "roberta_e4": {
+        "run_name": "roberta_e4_huber",
+        "backbone": "roberta",
+        "loss": "huber",
+        "huber_delta": 1.0,
+    },
+    "roberta_e5": {
+        "run_name": "roberta_e5_aux_cls",
+        "backbone": "roberta",
+        "loss": "mse",
+        "aux_cls_weight": 0.2,
+        "aux_blend": 0.3,
+    },
     "roberta_v2": {
         "run_name": "roberta_v2",
         "backbone": "roberta",
@@ -28,6 +65,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "gradient_accumulation_steps": 2,
         "epochs": 5,
         "truncation_strategy": "head_tail",
+        "bucket_by_length": True,
     },
 }
 
@@ -42,10 +80,13 @@ class TrainConfig:
 
     loss: str = "huber"
     huber_delta: float = 1.0
+    aux_cls_weight: float = 0.0   # E5: > 0 kích hoạt đầu phân loại phụ 5 lớp (reg + λ·CE)
+    aux_blend: float = 0.0        # E5: tỉ trọng trộn (1-β)·reg + β·E[stars|cls]
     seed: int = 42
 
     max_length: int = 256
     truncation_strategy: str = "tail"
+    bucket_by_length: bool = False  # E2: gom batch theo độ dài để giảm padding thừa ở 512
     batch_size: int = 16
     gradient_accumulation_steps: int = 1
     epochs: int = 3
@@ -78,6 +119,10 @@ class TrainConfig:
             raise ValueError("epochs, batch_size, max_length và gradient_accumulation_steps phải >= 1")
         if self.lr <= 0 or not (0.0 <= self.warmup_ratio < 1.0) or not (0.0 <= self.dropout < 1.0):
             raise ValueError("lr > 0, warmup_ratio và dropout phải thuộc [0, 1)")
+        if self.aux_cls_weight < 0.0 or not (0.0 <= self.aux_blend <= 1.0):
+            raise ValueError("aux_cls_weight >= 0 và aux_blend phải thuộc [0, 1]")
+        if self.aux_blend > 0.0 and self.aux_cls_weight == 0.0:
+            raise ValueError("aux_blend > 0 yêu cầu aux_cls_weight > 0 để huấn luyện đầu phân loại phụ")
 
         if not self.run_name:
             self.run_name = self.backbone

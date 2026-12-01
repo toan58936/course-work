@@ -1,6 +1,7 @@
-"""Đánh giá tập Test, gộp bảng dự đoán, xuất model_summary.csv và suy luận nhanh.
+"""Đánh giá tập Val/Test, gộp bảng dự đoán, xuất model_summary.csv và suy luận nhanh.
 
 Ví dụ:
+    python -m src.evaluate val  --checkpoint outputs/roberta_mse_saved/checkpoints/roberta_mse/best_model.pt --model roberta_mse --work-dir .
     python -m src.evaluate test --checkpoint checkpoints/roberta_v2/best_model.pt --model roberta_v2 --work-dir /kaggle/working
     python -m src.evaluate text --checkpoint checkpoints/roberta_v2/best_model.pt --text "Great food, slow service"
 """
@@ -25,6 +26,7 @@ from src.config import BACKBONES
 from src.data import create_split_loader, encode_batch
 from src.model import build_model, build_tokenizer
 from src.train import (
+    _build_pred_frame,
     evaluate,
     get_device,
     load_checkpoint,
@@ -41,7 +43,7 @@ def load_trained_model(
     *,
     backbone_config=None,
 ) -> tuple[torch.nn.Module, dict]:
-    """Dựng lại mô hình offline từ best_model.pt, trả về (model ở chế độ eval, info)."""
+    """Dựng lại mô hình offline từ best_model.pt (tương thích cả Tầng 2 cũ và E5 có aux head)."""
     ckpt = load_checkpoint(checkpoint_path, map_location="cpu")
     run_config = ckpt.get("run_config")
     model_state = ckpt.get("model_state_dict")
@@ -64,12 +66,18 @@ def load_trained_model(
         )
         backbone_config = AutoConfig.from_pretrained(BACKBONES[backbone]["hf_name"])
 
+    aux_cls_weight = float(run_config.get("aux_cls_weight", 0.0))
+    aux_blend = float(run_config.get("aux_blend", 0.0))
+    has_aux = (aux_cls_weight > 0.0) or any(k.startswith("cls_head.") for k in model_state)
+
     model = build_model(
         backbone,
         pooling=run_config.get("pooling", "mean"),
         dropout=float(run_config.get("dropout", 0.1)),
         pretrained=False,
         backbone_config=backbone_config,
+        use_aux_cls=has_aux,
+        aux_blend=aux_blend,
     )
     model.load_state_dict(model_state)
     dev = get_device(device) if isinstance(device, str) else device
@@ -136,23 +144,28 @@ def predict_texts(
     return float(arr[0]) if single else arr
 
 
-def evaluate_test_run(
+def evaluate_split_run(
     checkpoint_path: str | Path,
     model_name: str,
     data_dir: str | Path,
     results_dir: str | Path,
     *,
+    split: str = "test",
     batch_size: int = 32,
     device: str | torch.device = "auto",
     fp16: Optional[bool] = None,
+    bucket_by_length: Optional[bool] = None,
     num_workers: int = 0,
     overwrite: bool = False,
     tokenizer=None,
 ) -> dict:
-    """Nạp best_model.pt, tự đồng bộ max_length/head_tail và chạy tập Test đúng một lần."""
+    """Nạp best_model.pt, chấm điểm trên val.parquet hoặc test.parquet và giữ đúng thứ tự review_id."""
+    if split not in ("val", "test"):
+        raise ValueError(f"split phải là 'val' hoặc 'test', nhận: {split!r}")
+
     preds_dir = Path(results_dir) / "preds"
-    csv_path = preds_dir / f"{model_name}_test.csv"
-    meta_path = preds_dir / f"{model_name}_test_meta.json"
+    csv_path = preds_dir / f"{model_name}_{split}.csv"
+    meta_path = preds_dir / f"{model_name}_{split}_meta.json"
     if csv_path.exists() and not overwrite:
         raise FileExistsError(f"Đã tồn tại {csv_path}. Truyền overwrite=True để ghi đè.")
 
@@ -163,47 +176,50 @@ def evaluate_test_run(
     run_cfg = info["run_config"]
     max_length = int(run_cfg.get("max_length", 256))
     strategy = run_cfg.get("truncation_strategy", "tail")
+    use_bucket = bool(run_cfg.get("bucket_by_length", False)) if bucket_by_length is None else bool(bucket_by_length)
     tok = tokenizer or build_tokenizer(info["backbone"])
 
-    test_loader = create_split_loader(
-        Path(data_dir) / "test.parquet",
+    parquet_path = Path(data_dir) / f"{split}.parquet"
+    canonical_ids = pd.read_parquet(parquet_path, columns=["review_id"])["review_id"].astype(str).tolist()
+    loader = create_split_loader(
+        parquet_path,
         tok,
         batch_size=batch_size,
         max_length=max_length,
         truncation_strategy=strategy,
         shuffle=False,
+        bucket_by_length=use_bucket,
         num_workers=num_workers,
     )
 
     t0 = time.time()
-    res = evaluate(model, test_loader, dev, fp16=use_fp16)
+    res = evaluate(model, loader, dev, fp16=use_fp16)
     if dev.type == "cuda":
         torch.cuda.synchronize()
     inference_seconds = float(time.time() - t0)
 
     split_id = resolve_split_id(data_dir) or resolve_split_id(run_cfg.get("data_dir"))
-    pred_clipped = metrics.clip_scores(res["y_pred_raw"])
-    df = pd.DataFrame({
-        "review_id": res["review_id"],
-        "true_stars": res["y_true"].astype(int),
-        "pred_raw": res["y_pred_raw"],
-        "pred": pred_clipped,
-        "split_id": split_id,
-    })
+    df = _build_pred_frame(res, split_id, canonical_ids=canonical_ids)
     write_atomic(csv_path, lambda p: df.to_csv(p, index=False))
 
-    test_rmse = metrics.rmse(res["y_true"], res["y_pred_raw"], clip=True)
-    test_mae = metrics.mae(res["y_true"], res["y_pred_raw"], clip=True)
+    eval_rmse = metrics.rmse(res["y_true"], res["y_pred_raw"], clip=True)
+    eval_mae = metrics.mae(res["y_true"], res["y_pred_raw"], clip=True)
+    eval_macro_mae = float(res["macro_mae"])
     meta = {
         "model": model_name,
+        "split": split,
         "run_name": info["run_name"],
         "backbone": info["backbone"],
         "checkpoint_epoch": info["epoch"],
         "max_length": max_length,
         "truncation_strategy": strategy,
+        "bucket_by_length": use_bucket,
+        "aux_cls_weight": float(run_cfg.get("aux_cls_weight", 0.0)),
+        "aux_blend": float(run_cfg.get("aux_blend", 0.0)),
         "n": len(df),
-        "rmse": test_rmse,
-        "mae": test_mae,
+        "rmse": eval_rmse,
+        "mae": eval_mae,
+        "macro_mae": eval_macro_mae,
         "rmse_raw": metrics.rmse(res["y_true"], res["y_pred_raw"], clip=False),
         "inference_seconds": inference_seconds,
         "fp16": use_fp16,
@@ -212,10 +228,41 @@ def evaluate_test_run(
     }
     write_json(meta_path, meta)
     print(
-        f"[Test: {model_name}] RMSE={test_rmse:.4f} | MAE={test_mae:.4f} | "
-        f"max_len={max_length} ({strategy}) | {inference_seconds:.1f}s"
+        f"[{split.upper()}: {model_name}] RMSE={eval_rmse:.4f} | MAE={eval_mae:.4f} | "
+        f"Macro-MAE={eval_macro_mae:.4f} | max_len={max_length} ({strategy}, bucket={use_bucket}) | {inference_seconds:.1f}s"
     )
     return meta
+
+
+def evaluate_test_run(
+    checkpoint_path: str | Path,
+    model_name: str,
+    data_dir: str | Path,
+    results_dir: str | Path,
+    *,
+    batch_size: int = 32,
+    device: str | torch.device = "auto",
+    fp16: Optional[bool] = None,
+    bucket_by_length: Optional[bool] = None,
+    num_workers: int = 0,
+    overwrite: bool = False,
+    tokenizer=None,
+) -> dict:
+    """Wrapper tương thích ngược cho evaluate_split_run(..., split='test')."""
+    return evaluate_split_run(
+        checkpoint_path,
+        model_name,
+        data_dir,
+        results_dir,
+        split="test",
+        batch_size=batch_size,
+        device=device,
+        fp16=fp16,
+        bucket_by_length=bucket_by_length,
+        num_workers=num_workers,
+        overwrite=overwrite,
+        tokenizer=tokenizer,
+    )
 
 
 def _count_tokens_bert(texts: list[str]) -> list[int]:
@@ -364,16 +411,23 @@ def export_model_summary(
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Đánh giá tập Test hoặc suy luận nhanh bằng checkpoint")
+    parser = argparse.ArgumentParser(description="Đánh giá tập Val/Test hoặc suy luận nhanh bằng checkpoint")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_test = sub.add_parser("test", help="Chạy đánh giá 1 checkpoint trên test.parquet")
-    p_test.add_argument("--checkpoint", required=True, help="Đường dẫn tới best_model.pt")
-    p_test.add_argument("--model", required=True, help="Tên mô hình xuất ra (vd: bert, roberta_v2)")
-    p_test.add_argument("--work-dir", default=".", help="Thư mục gốc chứa data/ và results/")
-    p_test.add_argument("--batch-size", type=int, default=32)
-    p_test.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
-    p_test.add_argument("--overwrite", action="store_true")
+    for cmd_name, desc in (
+        ("test", "Chạy đánh giá 1 checkpoint trên test.parquet"),
+        ("val", "Chạy đánh giá 1 checkpoint trên val.parquet"),
+    ):
+        p = sub.add_parser(cmd_name, help=desc)
+        p.add_argument("--checkpoint", required=True, help="Đường dẫn tới best_model.pt")
+        p.add_argument("--model", required=True, help="Tên mô hình xuất ra (vd: roberta_mse, roberta_v2)")
+        p.add_argument("--work-dir", default=".", help="Thư mục gốc chứa data/ và results/")
+        p.add_argument("--data-dir", default=None, help="Ghi đè thư mục chứa val.parquet/test.parquet")
+        p.add_argument("--results-dir", default=None, help="Ghi đè thư mục xuất results/")
+        p.add_argument("--batch-size", type=int, default=32)
+        p.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
+        p.add_argument("--bucket-by-length", action="store_true", help="Bật gom batch theo độ dài khi suy luận")
+        p.add_argument("--overwrite", action="store_true")
 
     p_text = sub.add_parser("text", help="Suy luận thử 1 câu review")
     p_text.add_argument("--checkpoint", required=True, help="Đường dẫn tới best_model.pt")
@@ -381,11 +435,20 @@ def main(argv=None) -> int:
     p_text.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
 
     args = parser.parse_args(argv)
-    if args.command == "test":
+    if args.command in ("test", "val"):
         work = Path(args.work_dir)
-        evaluate_test_run(
-            args.checkpoint, args.model, work / "data", work / "results",
-            batch_size=args.batch_size, device=args.device, overwrite=args.overwrite,
+        data_dir = Path(args.data_dir) if args.data_dir else work / "data"
+        results_dir = Path(args.results_dir) if args.results_dir else work / "results"
+        evaluate_split_run(
+            args.checkpoint,
+            args.model,
+            data_dir,
+            results_dir,
+            split=args.command,
+            batch_size=args.batch_size,
+            device=args.device,
+            bucket_by_length=True if args.bucket_by_length else None,
+            overwrite=args.overwrite,
         )
         return 0
 
@@ -393,7 +456,10 @@ def main(argv=None) -> int:
     tok = build_tokenizer(info["backbone"])
     run_cfg = info["run_config"]
     score = predict_texts(
-        args.text, model, tok, device=args.device,
+        args.text,
+        model,
+        tok,
+        device=args.device,
         max_length=int(run_cfg.get("max_length", 256)),
         truncation_strategy=run_cfg.get("truncation_strategy", "tail"),
     )
