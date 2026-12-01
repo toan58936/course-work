@@ -10,3 +10,7 @@ torch
 tqdm
 jupyter
 ipykernel
+
+fastapi
+uvicorn
+pydantic
