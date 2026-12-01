@@ -26,7 +26,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "loss": "huber",
         "max_length": 512,
         "truncation_strategy": "head_tail",
-        "batch_size": 8,
+        "batch_size": 16,
         "gradient_accumulation_steps": 2,
         "epochs": 5,
     },
